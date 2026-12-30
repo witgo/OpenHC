@@ -131,21 +131,17 @@ class RfcommServer(
     }
 
     private fun readLoop(client: BluetoothSocket) {
-        val buffer = ByteArray(READ_BUFFER_BYTES)
         try {
-            val input = client.inputStream
-            while (true) {
-                val n = input.read(buffer)
-                if (n < 0) {
-                    if (!isConnectionClosed()) events.onClosed()
-                    return
-                }
-                if (n > 0 && !isConnectionClosed()) events.onData(buffer.copyOf(n))
-            }
-        } catch (e: IOException) {
-            if (isConnectionClosed()) return
-            // 对端关闭时安卓的蓝牙 socket 不返回 -1，而是抛出带「read return: -1」的异常。
-            if (e.message?.contains(PEER_CLOSED_TEXT) == true) events.onClosed() else events.onConnectionError("读失败：${describe(e)}")
+            RfcommReader.pump(
+                openInput = { client.inputStream },
+                bufferSize = READ_BUFFER_BYTES,
+                sink = object : RfcommReader.Sink {
+                    override fun isClosed() = isConnectionClosed()
+                    override fun onClosed() = events.onClosed()
+                    override fun onData(bytes: ByteArray) = events.onData(bytes)
+                    override fun onError(message: String) = events.onConnectionError(message)
+                },
+            )
         } finally {
             // 对端关闭或读出错后主动收尾：唤醒写线程并关闭 socket，不能等上层记得调用 closeConnection。
             if (!isConnectionClosed()) closeConnection()
@@ -205,8 +201,6 @@ class RfcommServer(
 
         /** RFCOMM 一帧通常不到 1 KB，读缓冲给足。 */
         const val READ_BUFFER_BYTES = 4096
-
-        const val PEER_CLOSED_TEXT = "read return: -1"
 
         fun daemon(name: String, body: () -> Unit): Thread {
             val t = Thread(body, name)
