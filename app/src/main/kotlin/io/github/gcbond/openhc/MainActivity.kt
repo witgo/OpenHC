@@ -318,8 +318,14 @@ class MainActivity : ComponentActivity() {
         }
         if (permitted) settings.usbAttachAccepted = true
         Log.i(TAG, "插线拉起")
-        // 真插线（闸门开着）按插线优先办；重新枚举照旧交给调度忽略。
-        controller.checkPlug { real -> requestStart(if (real) StartKind.PLUGGED else StartKind.USB_ATTACHED) }
+        // 真插线（没在连接、没在停止保护中、闸门开着）才按插线优先办；手机退回普通状态的重新枚举不开始。
+        controller.checkPlug { real ->
+            if (real) {
+                requestStart(StartKind.PLUGGED)
+            } else {
+                Log.i(TAG, "插线拉起：在连接中、停止保护中或手机没拔够时间，多半是重新枚举，不开始")
+            }
+        }
     }
 
     private fun requestStart(kind: StartKind) {

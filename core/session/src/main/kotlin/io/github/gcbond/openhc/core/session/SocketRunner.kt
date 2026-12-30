@@ -366,9 +366,22 @@ class SocketRunner(
             }
             is Input.Closed -> execute(session.onClosed(input.id, now()))
             is Input.Failed -> execute(session.onIoError(input.id, input.message, now()))
-            is Input.Task -> execute(input.block(now()))
+            is Input.Task -> execute(runTask(input.block))
             Input.Stop -> execute(session.stop(now()))
         }
+    }
+
+    /**
+     * 外部线程投进来的任务（触摸、媒体键、音频焦点、麦克风等）在协议线程上执行。
+     * 单个任务抛异常只记录并发出诊断，不能把整条协议线程拖垮（否则投屏、声音、网络会一起断）。
+     */
+    private fun runTask(block: (Long) -> List<SessionOutput>): List<SessionOutput> = try {
+        block(now())
+    } catch (e: Exception) {
+        val message = "协议线程任务执行出错：${describe(e)}"
+        options.log(message)
+        deliver(SessionEvent.Diagnostic(SessionLayer.SESSION, message))
+        emptyList()
     }
 
     private fun drainImmediate() {

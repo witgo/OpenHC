@@ -121,6 +121,24 @@ internal object ReconnectPolicy {
  * - 同一台手机两次拨号至少隔 [cooldownMillis]：车机拨号本身会让手机蓝牙「连上」，系统会再报一次连上，
  *   比亚迪的广播还要排队几秒，可能在这次拨号失败之后才到，不挡就会接着再拨。冷却里收到的「连上」不算新的一次蓝牙连接。
  */
+/**
+ * 无线连接期间本地热点要不要开着待命（纯逻辑，JVM 单元测试覆盖；接线见 [WirelessController.syncHotspotStandby]）。
+ *
+ * 连接在进行（含已连上、正在收尾前）就保持；直连组、车机自带热点、已有线接手时不占本地热点。
+ * 不看「只用数据线连接」：用户中途打开它只停掉还没连上的等待、阻止之后的新连接，已在途的无线连接照常进行到结束，
+ * 不能把正在供手机使用的热点关掉。
+ */
+internal object HotspotStandbyPolicy {
+    fun standbyWanted(
+        hasAttempt: Boolean,
+        directGroup: Boolean,
+        carHotspot: Boolean,
+        reconnecting: Boolean,
+        phoneSeen: Boolean,
+        wiredActive: Boolean,
+    ): Boolean = hasAttempt && !directGroup && !carHotspot && (!reconnecting || phoneSeen) && !wiredActive
+}
+
 internal class ReconnectTriggers(private val cooldownMillis: Long = DEFAULT_COOLDOWN_MILLIS) {
 
     sealed class Decision {

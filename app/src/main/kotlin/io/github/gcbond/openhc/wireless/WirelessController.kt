@@ -239,7 +239,7 @@ class WirelessController(
             Log.w(TAG, "注册不了蓝牙开关的广播：${e.message}")
         }
         // 清单里「手机蓝牙连上」的入口按设置启停（安装后第一次启动、设置在别处被改过时对齐）。
-        handler.post { syncBluetoothReceiver() }
+        post { syncBluetoothReceiver() }
     }
 
     /** 发触摸用，主线程读。 */
@@ -789,7 +789,7 @@ class WirelessController(
         }
         Log.i(TAG, "车机主动拨手机（${MacText.mask(address)}）：$why；界面带到前台 $SURFACE_WAIT_MS 毫秒后再拨")
         waitingForUi = true
-        handler.postDelayed({
+        postDelayed(SURFACE_WAIT_MS) {
             waitingForUi = false
             when {
                 attempt != null -> {
@@ -807,7 +807,7 @@ class WirelessController(
                 }
             }
             syncHotspotStandby()
-        }, SURFACE_WAIT_MS)
+        }
     }
 
     private fun uiVisible(): Boolean = (app as? OpenHcApp)?.uiVisibility?.visible != false
@@ -1341,7 +1341,15 @@ class WirelessController(
     }
 
     private fun notifyHost() {
-        mainHandler.post { for (listener in hostListeners) listener.onControllerChanged() }
+        mainHandler.post {
+            for (listener in hostListeners) {
+                try {
+                    listener.onControllerChanged()
+                } catch (e: Exception) {
+                    Log.e(TAG, "界面监听回调出错", e)
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 工具
@@ -1361,23 +1369,48 @@ class WirelessController(
 
     private fun post(block: () -> Unit) {
         handler.post {
-            block()
-            syncHotspotStandby()
+            try {
+                block()
+            } catch (e: Exception) {
+                Log.e(TAG, "调度任务出错", e)
+            } finally {
+                try {
+                    syncHotspotStandby()
+                } catch (e: Exception) {
+                    Log.e(TAG, "同步热点状态出错", e)
+                }
+            }
         }
+    }
+
+    private fun postDelayed(delayMs: Long, block: () -> Unit) {
+        handler.postDelayed({
+            try {
+                block()
+            } catch (e: Exception) {
+                Log.e(TAG, "定时任务出错", e)
+            }
+        }, delayMs)
     }
 
     /**
      * 按现在的情况开着或关掉留着的热点。有连接在进行就开着（车机主动回连要等连上手机的蓝牙控制通道）；连接结束
      * （或切到仅有线、有线接手）就关掉，「退出后恢复车机 WiFi」开着时复查车机 WiFi（下一次又开热点时作废）。
+     * 用户中途打开「只用数据线连接」时，已在途的无线连接照常进行到结束，热点也要保持到它结束。
      */
     private fun syncHotspotStandby() {
         val current = attempt
         // 车机主动回连要等车机连上手机的蓝牙控制通道才开：手机不在旁边时不顶掉车机自己的 WiFi。
         // 建直连组的连接不开热点（开热点会停掉车机 WiFi，组就建不起来了）。
         // 用车机自带热点的连接也不开：开本地热点会把车主开的热点挤掉。
-        val wanted = current != null && !current.directGroup && current.carHotspot == null &&
-            (current.kind != Kind.RECONNECT || current.phoneSeen) &&
-            !wirelessPrefs.wiredOnly && !wiredActive()
+        val wanted = HotspotStandbyPolicy.standbyWanted(
+            hasAttempt = current != null,
+            directGroup = current?.directGroup == true,
+            carHotspot = current?.carHotspot != null,
+            reconnecting = current?.kind == Kind.RECONNECT,
+            phoneSeen = current?.phoneSeen == true,
+            wiredActive = wiredActive(),
+        )
         if (wanted == hotspotStandby) return
         hotspotStandby = wanted
         if (wanted) {

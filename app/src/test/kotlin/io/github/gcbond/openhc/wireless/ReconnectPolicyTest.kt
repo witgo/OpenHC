@@ -186,4 +186,107 @@ class ReconnectPolicyTest {
         val scanned = WirelessReducer.reduce(scanning, WirelessSignal.Wireless(WirelessEvent.PhoneBluetoothConnected("02:00:00:00:00:02")))
         assertTrue(ReconnectPolicy.phoneOnWireless(scanned))
     }
+
+    @Test
+    fun hotspotStandbyStaysOnWhileAttemptInFlight() {
+        // 有在途连接就保持热点待命：策略本身没有 wiredOnly 入参，用户中途打开「只用数据线连接」也关不掉它，
+        // 已在途的无线连接照常进行到结束（之前同步逻辑看 wiredOnly 会导致热点被关掉）。
+        assertTrue(
+            HotspotStandbyPolicy.standbyWanted(
+                hasAttempt = true,
+                directGroup = false,
+                carHotspot = false,
+                reconnecting = false,
+                phoneSeen = false,
+                wiredActive = false,
+            ),
+        )
+    }
+
+    @Test
+    fun hotspotStandbyOffWithoutAttemptOrWhenHotspotNotUsed() {
+        assertFalse(
+            HotspotStandbyPolicy.standbyWanted(
+                hasAttempt = false,
+                directGroup = false,
+                carHotspot = false,
+                reconnecting = false,
+                phoneSeen = true,
+                wiredActive = false,
+            ),
+        )
+        assertFalse(
+            HotspotStandbyPolicy.standbyWanted(
+                hasAttempt = true,
+                directGroup = true,
+                carHotspot = false,
+                reconnecting = false,
+                phoneSeen = true,
+                wiredActive = false,
+            ),
+            "直连组不开热点",
+        )
+        assertFalse(
+            HotspotStandbyPolicy.standbyWanted(
+                hasAttempt = true,
+                directGroup = false,
+                carHotspot = true,
+                reconnecting = false,
+                phoneSeen = true,
+                wiredActive = false,
+            ),
+            "车机自带热点时不占本地热点",
+        )
+    }
+
+    @Test
+    fun hotspotStandbyWaitsForPhoneOnReconnectButWarmsOnScan() {
+        assertFalse(
+            HotspotStandbyPolicy.standbyWanted(
+                hasAttempt = true,
+                directGroup = false,
+                carHotspot = false,
+                reconnecting = true,
+                phoneSeen = false,
+                wiredActive = false,
+            ),
+            "车机主动回连在手机蓝牙连上前不开热点",
+        )
+        assertTrue(
+            HotspotStandbyPolicy.standbyWanted(
+                hasAttempt = true,
+                directGroup = false,
+                carHotspot = false,
+                reconnecting = true,
+                phoneSeen = true,
+                wiredActive = false,
+            ),
+        )
+        // 扫码等待（不是车机主动回连）时手机还没连上也先开好热点。
+        assertTrue(
+            HotspotStandbyPolicy.standbyWanted(
+                hasAttempt = true,
+                directGroup = false,
+                carHotspot = false,
+                reconnecting = false,
+                phoneSeen = false,
+                wiredActive = false,
+            ),
+        )
+    }
+
+    @Test
+    fun hotspotStandbyYieldsToWiredActive() {
+        assertFalse(
+            HotspotStandbyPolicy.standbyWanted(
+                hasAttempt = true,
+                directGroup = false,
+                carHotspot = false,
+                reconnecting = false,
+                phoneSeen = true,
+                wiredActive = true,
+            ),
+            "有线接手后本地热点要关掉",
+        )
+    }
 }

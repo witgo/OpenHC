@@ -78,6 +78,45 @@ class ReplugGate(val absentMillis: Long) {
     }
 }
 
+/**
+ * 手机插着时用户点了「停止」：这次插入不再自动开始（手机重新枚举、界面回到前台都不行），
+ * 直到手机连续不在够久（和拔线重插同样长）或用户明确要求重新开始（[release]）。不是线程安全的。
+ */
+class StopHold(val absentMillis: Long) {
+
+    init {
+        require(absentMillis > 0) { "absentMillis 必须为正" }
+    }
+
+    /** 正在保护这次插入：USB 接入/重新枚举不算新插线。 */
+    var isHolding: Boolean = false
+        private set
+
+    private val absence = AbsenceTimer()
+
+    /** 记录一次用户停止；[phonePresent] 是此刻手机在不在车机上。 */
+    fun hold(nowMillis: Long, phonePresent: Boolean) {
+        isHolding = true
+        absence.reset()
+        absence.update(phonePresent, nowMillis)
+    }
+
+    /** 报告此刻手机在不在。连续不在够久后解除并返回 true；否则返回 false。 */
+    fun onPresence(phonePresent: Boolean, nowMillis: Long): Boolean {
+        if (!isHolding) return false
+        absence.update(phonePresent, nowMillis)
+        if (!absence.away || absence.awayFor(nowMillis) < absentMillis) return false
+        release()
+        return true
+    }
+
+    /** 解除（手机已经拔下够久，或者用户明确点开始/重试）。 */
+    fun release() {
+        isHolding = false
+        absence.reset()
+    }
+}
+
 /** 开始连接的请求从哪来。 */
 enum class StartTrigger {
     /** 首页「开始」按钮：用户明确要连。 */
@@ -105,12 +144,18 @@ enum class StartDecision {
 object StartPolicy {
     /**
      * - 用户要求连接期间（[connectionWanted]）一律忽略：会话中途的重新枚举不能打断它；
+     * - 用户停止后 [stoppedWhilePlugged] 仍为 true 时，「接入」同样不算数：手机退回普通状态的重新枚举不能把停止撤销掉；
      * - 闸门开着（没用过这次插入，或手机已经拔下够久）就开始；
-     * - 闸门关着时，「接入」不算数：用户点了停止之后手机退回普通状态那一下也是「接入」，不能把停止撤销掉；
-     *   用户拔够了时间再插，闸门已经打开，照常开始。只有「开始」按钮才进入等拔线重插。
+     * - 闸门关着时，「接入」不算数：只有「开始」按钮才进入等拔线重插。
      */
-    fun decide(trigger: StartTrigger, connectionWanted: Boolean, gateOpen: Boolean): StartDecision = when {
+    fun decide(
+        trigger: StartTrigger,
+        connectionWanted: Boolean,
+        gateOpen: Boolean,
+        stoppedWhilePlugged: Boolean = false,
+    ): StartDecision = when {
         connectionWanted -> StartDecision.IGNORE
+        trigger == StartTrigger.USB_ATTACH && stoppedWhilePlugged -> StartDecision.IGNORE
         gateOpen -> StartDecision.START
         trigger == StartTrigger.USB_ATTACH -> StartDecision.IGNORE
         else -> StartDecision.WAIT_FOR_REPLUG

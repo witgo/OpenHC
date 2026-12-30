@@ -1029,6 +1029,93 @@ class SocketRunnerTest {
         }
     }
 
+    /**
+     * 用例描述：外部线程 submit 的任务抛 RuntimeException 时只记录日志并发诊断，协议线程继续处理后续任务并能正常停止
+     * 预制条件：SocketRunner 已启动，会话按脚本记录调用
+     * 输入参数：第一个任务抛 IllegalStateException("任务炸了")，第二个任务把执行结果写入 Box
+     * 预期结果：发出唯一一条 SESSION 诊断且消息精确匹配；日志记录同一条消息；failure 保持 null；后续任务执行；
+     *          stop 后正常结束、调用序列为 start、stop、最后事件为 Ended(LocalStop)
+     *
+     * Given：
+     *  1. 启动 SocketRunner 并收集事件与日志
+     *  2. 提交一个抛异常的任务并用 CountDownLatch 等待它执行
+     * When：
+     *  执行：提交后续任务 → 断言诊断与状态 → 调用 runner.stop()
+     * Then：
+     *  1. 断言诊断消息与日志内容精确匹配
+     *  2. 断言 failure 为 null 且后续任务的结果被写回
+     *  3. 断言正常停止且事件以 Ended(LocalStop) 结束
+     */
+    @Test
+    fun submitTaskExceptionIsReportedAndProtocolThreadSurvives() {
+        val session = ScriptedSession()
+        val logs: MutableList<String> = Collections.synchronizedList(ArrayList())
+        val runner = runner(session, SocketRunner.Options(threadName = prefix, log = { logs += it }))
+        val thrown = CountDownLatch(1)
+        runner.submit {
+            thrown.countDown()
+            throw IllegalStateException("任务炸了")
+        }
+        assertTrue(thrown.await(5, TimeUnit.SECONDS), "任务没有执行")
+        val after = Box<String>()
+        runner.submit { now ->
+            after.set("后续任务到达：$now")
+            emptyList()
+        }
+        assertTrue(after.get().startsWith("后续任务到达："), after.get())
+        assertNull(runner.failure, "单个任务异常不能让协议线程失败")
+        assertFalse(runner.isTerminated)
+        assertTrue(events.none { it is SessionEvent.Ended }, "异常任务不应结束会话：$events")
+        val diagnostics = events.filterIsInstance<SessionEvent.Diagnostic>()
+        assertEquals(1, diagnostics.size, events.toString())
+        assertEquals(SessionLayer.SESSION, diagnostics.single().layer)
+        assertEquals("协议线程任务执行出错：IllegalStateException：任务炸了", diagnostics.single().message)
+        assertTrue(
+            logs.any { it == "协议线程任务执行出错：IllegalStateException：任务炸了" },
+            logs.toString(),
+        )
+        runner.stop()
+        assertTrue(runner.awaitTermination(5_000))
+        assertNull(runner.failure)
+        assertEquals(listOf("start", "stop"), session.calls)
+        assertEquals(EndReason.LocalStop, (events.last() as SessionEvent.Ended).reason)
+    }
+
+    /**
+     * 用例描述：任务里抛出 Error（不是 Exception）仍走原失败路径，runner.failure 记下该错误并收尾结束
+     * 预制条件：SocketRunner 已启动，会话 stop 返回 Ended(LocalStop)
+     * 输入参数：任务抛 AssertionError("严重错误")
+     * 预期结果：runner.failure 为该 AssertionError 且消息精确匹配；会话调用序列为 start、stop；正常终止
+     *
+     * Given：
+     *  1. 启动 SocketRunner
+     *  2. 提交一个抛 AssertionError 的任务并等待执行
+     * When：
+     *  执行：等待 runner 结束
+     * Then：
+     *  1. 断言 failure 类型与消息精确匹配
+     *  2. 断言会话调用序列为 start、stop
+     *  3. 断言 runner 已终止且只收到一次 Ended
+     */
+    @Test
+    fun submitTaskErrorStillFailsTheRunner() {
+        val session = ScriptedSession()
+        val runner = runner(session)
+        val thrown = CountDownLatch(1)
+        runner.submit {
+            thrown.countDown()
+            throw AssertionError("严重错误")
+        }
+        assertTrue(thrown.await(5, TimeUnit.SECONDS), "任务没有执行")
+        assertTrue(runner.awaitTermination(5_000))
+        val failure = assertIs<AssertionError>(runner.failure)
+        assertEquals("严重错误", failure.message)
+        assertEquals(listOf("start", "stop"), session.calls)
+        val ended = events.filterIsInstance<SessionEvent.Ended>()
+        assertEquals(1, ended.size, events.toString())
+        assertEquals(EndReason.LocalStop, ended.single().reason)
+    }
+
     private companion object {
         val COUNTER = AtomicInteger()
     }

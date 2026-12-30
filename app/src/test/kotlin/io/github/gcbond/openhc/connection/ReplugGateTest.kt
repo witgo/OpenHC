@@ -161,9 +161,14 @@ class ReplugGateTest {
             "停止后马上再点开始，不再等拔线重插",
         )
         assertEquals(
-            StartDecision.START,
-            StartPolicy.decide(StartTrigger.USB_ATTACH, connectionWanted = false, gateOpen = gate.isOpen(1_000)),
-            "插线事件也不受旧的拔线要求影响",
+            StartDecision.IGNORE,
+            StartPolicy.decide(
+                StartTrigger.USB_ATTACH,
+                connectionWanted = false,
+                gateOpen = gate.isOpen(1_000),
+                stoppedWhilePlugged = true,
+            ),
+            "停止后手机重新枚举的接入不算数，不会撤销停止",
         )
     }
 
@@ -181,5 +186,117 @@ class ReplugGateTest {
             StartDecision.START,
             StartPolicy.decide(StartTrigger.USB_ATTACH, connectionWanted = false, gateOpen = gate.isOpen(9_000)),
         )
+    }
+
+    @Test
+    fun stopHoldReleasesOnlyAfterContinuousAbsence() {
+        val hold = StopHold(absentMillis = 5_000)
+        assertFalse(hold.isHolding)
+        assertFalse(hold.onPresence(phonePresent = false, nowMillis = 0), "没在保护时不解除")
+
+        hold.hold(nowMillis = 0, phonePresent = true)
+        assertTrue(hold.isHolding)
+        // 手机短暂断开（例如重新枚举）又出现：计时重来。
+        assertFalse(hold.onPresence(false, 1_000))
+        assertFalse(hold.onPresence(false, 4_999), "4.999 秒还不够")
+        assertFalse(hold.onPresence(true, 5_000))
+        assertTrue(hold.isHolding)
+        assertFalse(hold.onPresence(false, 6_000))
+        assertFalse(hold.onPresence(false, 10_999))
+        assertTrue(hold.onPresence(false, 11_000), "连续离开够 5 秒解除")
+        assertFalse(hold.isHolding)
+        assertFalse(hold.onPresence(false, 20_000), "解除后不再报告解除")
+    }
+
+    @Test
+    fun stopHoldCountsAbsenceFromHoldWhenPhoneAlreadyGone() {
+        val hold = StopHold(absentMillis = 5_000)
+        hold.hold(nowMillis = 100, phonePresent = false)
+        assertFalse(hold.onPresence(false, 5_099))
+        assertTrue(hold.onPresence(false, 5_100))
+        assertFalse(hold.isHolding)
+    }
+
+    @Test
+    fun stopHoldReleaseStopsProtectingImmediately() {
+        val hold = StopHold(absentMillis = 5_000)
+        hold.hold(nowMillis = 0, phonePresent = true)
+        hold.release()
+        assertFalse(hold.isHolding)
+        assertFalse(hold.onPresence(false, 100_000), "明确解除后即使手机离开很久也不再报告")
+    }
+
+    @Test
+    fun stopHoldRejectsNonPositiveDuration() {
+        assertFailsWith<IllegalArgumentException> { StopHold(0) }
+        assertFailsWith<IllegalArgumentException> { StopHold(-1) }
+    }
+
+    @Test
+    fun usbAttachIsIgnoredWhileStoppedButButtonStartsImmediately() {
+        // 停止后手机还插着（闸门开着，例如停止时已解除闸门）：重新枚举的接入不能撤销停止。
+        assertEquals(
+            StartDecision.IGNORE,
+            StartPolicy.decide(
+                StartTrigger.USB_ATTACH,
+                connectionWanted = false,
+                gateOpen = true,
+                stoppedWhilePlugged = true,
+            ),
+        )
+        assertEquals(
+            StartDecision.START,
+            StartPolicy.decide(
+                StartTrigger.BUTTON,
+                connectionWanted = false,
+                gateOpen = true,
+                stoppedWhilePlugged = true,
+            ),
+            "用户点开始仍然立即开始",
+        )
+        // 闸门关着时点开始改为等拔线重插，接入照样忽略。
+        assertEquals(
+            StartDecision.WAIT_FOR_REPLUG,
+            StartPolicy.decide(
+                StartTrigger.BUTTON,
+                connectionWanted = false,
+                gateOpen = false,
+                stoppedWhilePlugged = true,
+            ),
+        )
+        assertEquals(
+            StartDecision.IGNORE,
+            StartPolicy.decide(
+                StartTrigger.USB_ATTACH,
+                connectionWanted = false,
+                gateOpen = false,
+                stoppedWhilePlugged = true,
+            ),
+        )
+        // 停止保护因手机连续离开够久解除后（stoppedWhilePlugged = false），插线照常自动开始。
+        assertEquals(
+            StartDecision.START,
+            StartPolicy.decide(
+                StartTrigger.USB_ATTACH,
+                connectionWanted = false,
+                gateOpen = true,
+                stoppedWhilePlugged = false,
+            ),
+        )
+    }
+
+    @Test
+    fun connectionWantedStillIgnoresEverythingThenAStop() {
+        for (trigger in StartTrigger.values()) {
+            assertEquals(
+                StartDecision.IGNORE,
+                StartPolicy.decide(
+                    trigger,
+                    connectionWanted = true,
+                    gateOpen = true,
+                    stoppedWhilePlugged = true,
+                ),
+            )
+        }
     }
 }

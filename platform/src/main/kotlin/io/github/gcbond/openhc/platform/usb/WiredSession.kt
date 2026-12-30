@@ -83,6 +83,9 @@ class WiredSession(
     private var usbManager: UsbManager? = null
     private var phase = Phase.IDLE
 
+    /** 正在收尾（等搬运线程退出时可能还要过一会儿才发 Ended / 关闭资源 / 释放 [ACTIVE]）。 */
+    private var ending = false
+
     /** 每次换阶段加一；延迟任务到点时核对，阶段变过就作废。 */
     private var phaseToken = 0
 
@@ -386,23 +389,56 @@ class WiredSession(
     // ---------------------------------------------------------------- 收尾
 
     private fun end(reason: WiredEndReason, detail: String? = null) {
-        if (phase == Phase.ENDED) return
-        enterPhase(Phase.ENDED)
+        if (phase == Phase.ENDED || ending) return
+        ending = true
         onGranted = null
         handler?.removeCallbacksAndMessages(null)
         unregisterReceiver()
-        // 顺序要紧：先等搬运线程退出，再关 USB 连接和 TUN，最后解除 VPN 服务绑定。
-        // 搬运线程没按时退出（或在搬运线程自身触发停止）时不能并发关闭仍被使用的资源，改为延后由系统回收，避免崩溃。
+        // 顺序要紧：先等搬运线程退出，再关 USB 连接和 TUN，最后解除 VPN 服务绑定并允许下一次会话。
+        // 搬运线程没按时退出时不能并发关闭仍被使用的资源，也不能提前释放 ACTIVE 让新会话复用这些资源；
+        // 保留全部资源与 ACTIVE，等两个搬运线程都退出后再关闭并发出 Ended。
         val path = dataPath
-        val stopped = path?.stop() ?: true
+        if (path == null) {
+            finishEnd(reason, detail)
+            return
+        }
+        if (path.stop()) {
+            finishEnd(reason, detail)
+            return
+        }
+        log("搬运线程没有按时退出，等它退出后再关闭 USB/TUN，期间不允许新会话")
+        val cleanup = Thread({
+            while (!path.stop()) {
+                // stop() 会再等两个搬运线程一段；被中断只会提前返回 false，清掉中断标记继续等。
+                Thread.interrupted()
+            }
+            handler?.post {
+                if (phase == Phase.ENDED) return@post
+                finishEnd(reason, detail)
+            }
+        }, "OpenHC-WiredCleanup")
+        cleanup.isDaemon = true
+        cleanup.start()
+    }
+
+    /** 搬运线程已经退出（或从未启动）：关闭资源、释放会话互斥并通知 Ended。 */
+    private fun finishEnd(reason: WiredEndReason, detail: String?) {
+        if (phase == Phase.ENDED) return
+        enterPhase(Phase.ENDED)
         dataPath = null
-        if (stopped) {
-            usbLink?.close()
-            usbLink = null
-            vpnTunnel?.close()
-            vpnTunnel = null
-        } else {
-            log("搬运线程没有按时退出，暂不关闭 USB/TUN 以免并发关闭")
+        val link = usbLink
+        usbLink = null
+        val tunnel = vpnTunnel
+        vpnTunnel = null
+        try {
+            link?.close()
+        } catch (e: RuntimeException) {
+            log("关闭 USB 连接出错：${e.javaClass.simpleName}：${e.message}")
+        }
+        try {
+            tunnel?.close()
+        } catch (e: RuntimeException) {
+            log("关闭 TUN 出错：${e.javaClass.simpleName}：${e.message}")
         }
         ACTIVE.compareAndSet(this, null)
         log("会话结束：$reason${detail?.let { "（$it）" } ?: ""}")

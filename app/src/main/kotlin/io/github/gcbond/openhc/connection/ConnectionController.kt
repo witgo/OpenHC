@@ -127,8 +127,12 @@ class ConnectionController(context: Context) {
     /** 用户要求连接（从开始到停止，含等拔线重插）。 */
     private var connectionWanted = false
 
-    /** 用户在手机插着时点了「停止」：界面回到前台时不再自动开始（见 [startIfPlugged]）。只在 [handler] 线程上读写。 */
-    private var stoppedWhilePlugged = false
+    /**
+     * 用户在手机插着时点了「停止」：这次插入不再自动开始（手机重新枚举、界面回到前台都不行，
+     * 见 [startIfPlugged]、[onUsbAttached]），直到手机连续拔下够久或用户点开始。只在 [handler] 线程上读写。
+     */
+    private val stoppedHold = StopHold(REPLUG_ABSENT_MS)
+    private var stopWatchRunning = false
     private var attempt: Attempt? = null
     private var attemptCounter = 0
     private val gate = ReplugGate(REPLUG_ABSENT_MS)
@@ -142,37 +146,33 @@ class ConnectionController(context: Context) {
 
     /** 首页「开始」。 */
     fun start() = post {
-        stoppedWhilePlugged = false
+        releaseStoppedHold()
         onStartRequest(StartTrigger.BUTTON)
     }
 
     /** 应用被「设备接入」拉起（插线）。手机重新枚举也会走到这里，按 [StartPolicy] 忽略。 */
     fun onUsbAttached() = post {
-        // 闸门关着时的「接入」多半是手机切换模式的重新枚举（例如用户点了停止之后手机退回普通状态），不算重新插线。
-        if (gateOpen()) stoppedWhilePlugged = false
+        // 闸门关着或用户刚停止时，「接入」多半是手机重新枚举（例如手机退回普通状态），不算重新插线。
         onStartRequest(StartTrigger.USB_ATTACH)
     }
 
     /**
-     * 这次「设备接入」算不算真的插上了手机：没在连接，闸门开着（这次插入没用过，或手机拔下够久）。手机切换模式时的
-     * 重新枚举闸门关着，不算。结果在主线程回调。
+     * 这次「设备接入」算不算真的插上了手机：没在连接，不在停止保护中，闸门开着（这次插入没用过，或手机拔下够久）。
+     * 手机切换模式时的重新枚举不算。结果在主线程回调。
      */
     fun checkPlug(result: (Boolean) -> Unit) = post {
-        val real = attempt == null && !connectionWanted && gateOpen()
-        mainHandler.post { result(real) }
+        val real = attempt == null && !connectionWanted && !stoppedHold.isHolding && gateOpen()
+        postMain { result(real) }
     }
 
     /**
      * 界面回到前台时：手机插着、没在连接、闸门开着、用户也没在这次插入上点过「停止」，就在主线程上调 [start]（当作刚插上）。
      */
     fun startIfPlugged(start: () -> Unit) = post {
-        if (!phonePresent()) {
-            stoppedWhilePlugged = false
-            return@post
-        }
-        if (attempt == null && !connectionWanted && !stoppedWhilePlugged && gateOpen()) {
+        if (!phonePresent()) return@post
+        if (attempt == null && !connectionWanted && !stoppedHold.isHolding && gateOpen()) {
             Log.i(TAG, "界面回到前台时手机插着：当作刚插上")
-            mainHandler.post(start)
+            postMain(start)
         }
     }
 
@@ -182,6 +182,7 @@ class ConnectionController(context: Context) {
     /** 等拔线重插时，用户坚持马上再试（例如手机其实已经换过）。 */
     fun retryNow() = post {
         if (attempt != null) return@post
+        releaseStoppedHold()
         gate.disarm()
         connectionWanted = true
         beginAttempt()
@@ -190,8 +191,10 @@ class ConnectionController(context: Context) {
     /** 首页「停止」：本次连接按顺序收尾，不再自动重连；同时解除拔线闸门、停掉轮询，下次点开始立即开始。 */
     fun stop() = post {
         connectionWanted = false
-        // 手机还插着时用户点了停止：这次插入不再自动开始，拔下重插（或点开始）再说。
-        stoppedWhilePlugged = phonePresent()
+        // 用户点了停止：这次插入不再自动开始（手机退回普通状态的重新枚举、界面回到前台都不能撤销停止），
+        // 直到手机连续拔下够久或用户明确再点开始。手机此刻暂时不在也先保护起来，避免重新出现时被当成新插线。
+        stoppedHold.hold(SystemClock.elapsedRealtime(), phonePresent())
+        ensureStopWatch()
         disarmGate()
         val current = attempt
         apply(ConnectionSignal.StopRequested)
@@ -220,6 +223,7 @@ class ConnectionController(context: Context) {
             block(Notice.TrustStoreUnavailable(e.message ?: e.javaClass.simpleName))
             return@post
         }
+        releaseStoppedHold()
         gate.disarm()
         connectionWanted = true
         beginAttempt()
@@ -305,16 +309,23 @@ class ConnectionController(context: Context) {
     // ---------------------------------------------------------------- 开始
 
     private fun onStartRequest(trigger: StartTrigger) {
-        val decision = StartPolicy.decide(trigger, connectionWanted || attempt != null, gateOpen())
+        val decision = StartPolicy.decide(
+            trigger,
+            connectionWanted || attempt != null,
+            gateOpen(),
+            stoppedHold.isHolding,
+        )
         Log.i(TAG, "开始请求（$trigger）：$decision")
         when (decision) {
             StartDecision.IGNORE -> Unit
             StartDecision.START -> {
+                releaseStoppedHold()
                 gate.disarm()
                 connectionWanted = true
                 beginAttempt()
             }
             StartDecision.WAIT_FOR_REPLUG -> {
+                releaseStoppedHold()
                 connectionWanted = true
                 if (!requestForeground()) {
                     block(Notice.StartFailed(FOREGROUND_FAILED))
@@ -328,6 +339,7 @@ class ConnectionController(context: Context) {
 
     private fun beginAttempt() {
         if (attempt != null) return
+        releaseStoppedHold()
         val identity = when (val loaded = IdentityLoader.load(app)) {
             is IdentityLoader.Result.Loaded -> loaded.assets
             IdentityLoader.Result.Missing -> return block(Notice.IdentityMissing)
@@ -632,22 +644,27 @@ class ConnectionController(context: Context) {
         current.switchAbsence.reset()
         handler.post(object : Runnable {
             override fun run() {
-                if (current.finished || current.tearingDown || !current.waitingForSwitch) {
+                try {
+                    if (current.finished || current.tearingDown || !current.waitingForSwitch) {
+                        current.switchWatchRunning = false
+                        return
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    current.switchAbsence.update(phonePresent(), now)
+                    if (current.switchAbsence.awayFor(now) >= REPLUG_ABSENT_MS) {
+                        current.switchWatchRunning = false
+                        Log.i(TAG, "等手机切换时手机已拔下 ${REPLUG_ABSENT_MS / 1000} 秒以上：结束这次连接，重新等插线")
+                        current.replugSatisfied = true
+                        current.causes.onWiredEnded(WiredEndReason.PHONE_UNPLUGGED, null)
+                        apply(ConnectionSignal.StopRequested)
+                        teardown(current)
+                        return
+                    }
+                    postDelayed(GATE_POLL_MS, this)
+                } catch (e: Exception) {
                     current.switchWatchRunning = false
-                    return
+                    Log.e(TAG, "等手机切换的监视任务出错", e)
                 }
-                val now = SystemClock.elapsedRealtime()
-                current.switchAbsence.update(phonePresent(), now)
-                if (current.switchAbsence.awayFor(now) >= REPLUG_ABSENT_MS) {
-                    current.switchWatchRunning = false
-                    Log.i(TAG, "等手机切换时手机已拔下 ${REPLUG_ABSENT_MS / 1000} 秒以上：结束这次连接，重新等插线")
-                    current.replugSatisfied = true
-                    current.causes.onWiredEnded(WiredEndReason.PHONE_UNPLUGGED, null)
-                    apply(ConnectionSignal.StopRequested)
-                    teardown(current)
-                    return
-                }
-                handler.postDelayed(this, GATE_POLL_MS)
             }
         })
     }
@@ -701,8 +718,8 @@ class ConnectionController(context: Context) {
         // 3. 有线链路：稍等一下，让 TEARDOWN 和关连接的包经 TUN、USB 发到手机，再停。
         val wired = current.wired
         if (wired != null && !current.wiredEnded) {
-            handler.postDelayed({ if (!current.wiredEnded) wired.stop() }, LINK_DRAIN_MS)
-            handler.postDelayed({
+            postDelayed(LINK_DRAIN_MS) { if (!current.wiredEnded) wired.stop() }
+            postDelayed(WIRED_STOP_TIMEOUT_MS) {
                 if (!current.finished && !current.wiredEnded) {
                     Log.w(TAG, "有线会话 ${WIRED_STOP_TIMEOUT_MS / 1000} 秒内没有结束，不再等（下次开始可能报「已有有线会话」）")
                     current.wiredEnded = true
@@ -710,7 +727,7 @@ class ConnectionController(context: Context) {
                     current.replugRequired = current.carInfoMaybeSent
                     maybeFinish(current)
                 }
-            }, WIRED_STOP_TIMEOUT_MS)
+            }
         }
         maybeFinish(current)
     }
@@ -766,7 +783,7 @@ class ConnectionController(context: Context) {
     private fun ensureGatePolling() {
         if (gatePolling || !gate.isArmed || !connectionWanted) return
         gatePolling = true
-        handler.post(gatePoll)
+        post { gatePoll.run() }
     }
 
     private val gatePoll = object : Runnable {
@@ -788,7 +805,34 @@ class ConnectionController(context: Context) {
             }
             if (connectionWanted && attempt == null) apply(ConnectionSignal.ReplugWaiting(unplugged = !present))
             gatePolling = true
-            handler.postDelayed(this, GATE_POLL_MS)
+            postDelayed(GATE_POLL_MS, this)
+        }
+    }
+
+    /** 用户停止后保护本次插入：定时看手机在不在，连续拔下够久后解除保护。 */
+    private fun ensureStopWatch() {
+        if (stopWatchRunning || !stoppedHold.isHolding) return
+        stopWatchRunning = true
+        post { stopPoll.run() }
+    }
+
+    private fun releaseStoppedHold() {
+        stoppedHold.release()
+        stopWatchRunning = false
+        handler.removeCallbacks(stopPoll)
+    }
+
+    private val stopPoll = object : Runnable {
+        override fun run() {
+            stopWatchRunning = false
+            if (!stoppedHold.isHolding) return
+            val now = SystemClock.elapsedRealtime()
+            if (stoppedHold.onPresence(phonePresent(), now)) {
+                Log.i(TAG, "停止后手机已拔下 ${REPLUG_ABSENT_MS / 1000} 秒以上：下次插线照常自动开始")
+                return
+            }
+            stopWatchRunning = true
+            postDelayed(GATE_POLL_MS, this)
         }
     }
 
@@ -826,7 +870,15 @@ class ConnectionController(context: Context) {
     }
 
     private fun notifyHost() {
-        mainHandler.post { for (listener in hostListeners) listener.onControllerChanged() }
+        postMain {
+            for (listener in hostListeners) {
+                try {
+                    listener.onControllerChanged()
+                } catch (e: Exception) {
+                    Log.e(TAG, "界面监听回调出错", e)
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 工具
@@ -845,7 +897,37 @@ class ConnectionController(context: Context) {
     }
 
     private fun post(block: () -> Unit) {
-        handler.post(block)
+        handler.post {
+            try {
+                block()
+            } catch (e: Exception) {
+                Log.e(TAG, "调度任务出错", e)
+            }
+        }
+    }
+
+    private fun postDelayed(delayMs: Long, block: () -> Unit) {
+        postDelayed(delayMs, Runnable { block() })
+    }
+
+    private fun postDelayed(delayMs: Long, runnable: Runnable) {
+        handler.postDelayed({
+            try {
+                runnable.run()
+            } catch (e: Exception) {
+                Log.e(TAG, "定时任务出错", e)
+            }
+        }, delayMs)
+    }
+
+    private fun postMain(block: () -> Unit) {
+        mainHandler.post {
+            try {
+                block()
+            } catch (e: Exception) {
+                Log.e(TAG, "主线程回调出错", e)
+            }
+        }
     }
 
     private fun WiredState.toProgress(): WiredProgress? = when (this) {
