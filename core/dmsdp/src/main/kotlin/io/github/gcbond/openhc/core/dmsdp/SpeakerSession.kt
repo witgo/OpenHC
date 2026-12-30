@@ -393,8 +393,26 @@ internal class SpeakerSession(
         check?.onTrigger()
         val active = current
         if (active != null && active.info.dataSessionId == sessionId) {
-            note(active.info, "手机重复触发同一个数据会话，已回 200" + if (active.port != 0) "，重发 SETUP" else "")
-            if (active.port != 0) sendSetup(active, nowMillis)
+            if (active.port != 0 && active.data != null) {
+                // 同一数据会话的旧连接已接受/关闭（或正在重试）：监听端口已被单次接受语义占住，
+                // 重新开监听并重发带新端口的 SETUP，而不是把手机指向一个不会再接受的旧端口。
+                active.data?.finish()
+                active.data = null
+                active.port = 0
+                active.setupAtMillis = -1L
+                active.answer = null
+                active.statusCode = null
+                active.acceptedAtMillis = -1L
+                val pending = setups.entries.iterator()
+                while (pending.hasNext()) if (pending.next().value === active) pending.remove()
+                note(active.info, "手机重复触发同一个数据会话且旧连接已结束，已回 200，重新监听数据端口")
+                out?.add(DmsdpAction.OpenAudioListeners(active.info.transport))
+            } else if (active.port != 0) {
+                note(active.info, "手机重复触发同一个数据会话，已回 200，重发 SETUP")
+                sendSetup(active, nowMillis)
+            } else {
+                note(active.info, "手机重复触发同一个数据会话，数据端口还没开好，已回 200")
+            }
             return
         }
         if (active != null) end(active, AudioEndReason.REPLACED, nowMillis)

@@ -472,4 +472,31 @@ class MicSessionTest {
         assertNull(MicSession.parseParameters("1", "SampleRate=16000;Format=16;ChannelNum=6;Codec=1"))
         assertNull(MicSession.parseParameters("1", "SampleRate=16000;Format=16;ChannelNum=1;Codec=x"))
     }
+
+    /**
+     * 同一麦克风会话在 NEGOTIATING 状态重复触发：先清掉旧的待应答 OPTIONS CSeq 再发新的能力协商。
+     * 手机对旧 CSeq 2 的应答不再被接受（交出为未处理控制消息），新 CSeq 3 的应答被接受并记入诊断。
+     */
+    @Test
+    fun repeatedTriggerDropsOldPendingOptionCSeqAndAcceptsTheNewOne() {
+        val recorder = MicRecorder()
+        val session = session(recorder)
+        val first = texts(session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS"), now))
+        assertEquals(2, first.size, "$first")
+        assertTrue(first[0].startsWith("DMSDP/1.0 200 OK") && "CSeq: 7\r\n" in first[0], first[0])
+        assertTrue(first[1].startsWith("OPTIONS * DMSDP/1.0\r\n") && "CSeq: 2\r\n" in first[1], first[1])
+
+        val again = texts(session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", cseq = "17"), now))
+        assertEquals(2, again.size, "$again")
+        assertTrue(again[0].startsWith("DMSDP/1.0 200 OK") && "CSeq: 17\r\n" in again[0], again[0])
+        assertTrue(again[1].startsWith("OPTIONS * DMSDP/1.0\r\n") && "CSeq: 3\r\n" in again[1], again[1])
+
+        // 旧 CSeq 2 的应答已不属于麦克风：交回为未处理。
+        val stale = session.feed(DmsdpChannel.CONTROL, phone.encryptedText("DMSDP/1.0 200 OK\r\nCSeq: 2\r\n\r\n"), now)
+        assertIs<DmsdpEvent.UnhandledControlMessage>(stale.events().single())
+        // 新 CSeq 3 的应答被接受（按 CSeq 认出是给麦克风的），只记能力协商结果，不再有未处理消息。
+        val fresh = session.feed(DmsdpChannel.CONTROL, phone.encryptedText("DMSDP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"), now)
+        assertEquals(emptyList<DmsdpEvent>(), fresh.events(), fresh.toString())
+        assertEquals(1, recorder.notes().count { "能力协商：状态码 200，1 个头部" in it })
+    }
 }

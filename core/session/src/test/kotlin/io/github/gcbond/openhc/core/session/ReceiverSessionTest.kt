@@ -40,6 +40,7 @@ class ReceiverSessionTest {
         var now = 1_000L
         val listens = HashMap<SessionChannel, SessionAction.Listen>()
         val connects = HashMap<SessionChannel, SessionAction.Connect>()
+        val binds = HashMap<SessionChannel, SessionAction.BindUdp>()
         var udp: SessionAction.OpenUdp? = null
         private val names = HashMap<Int, String>()
 
@@ -69,6 +70,10 @@ class ReceiverSessionTest {
                     }
                     is SessionAction.OpenUdp -> {
                         udp = o
+                        names[o.id] = o.channel.name
+                    }
+                    is SessionAction.BindUdp -> {
+                        binds[o.channel] = o
                         names[o.id] = o.channel.name
                     }
                     else -> Unit
@@ -867,5 +872,66 @@ class ReceiverSessionTest {
         }
         d.data(SessionChannel.HISIGHT_CONTROL, "x")
         assertTrue("hisight.shutdown" !in d.layers.calls)
+    }
+
+    // ---------------- 虚拟 Modem 通话音频 ----------------
+
+    /** 让假的设备会话在控制连接上打开虚拟 Modem 的上下行 UDP 端点并完成绑定。 */
+    private fun virtualModemOpened(): Driver {
+        val d = Driver()
+        d.toDeviceReady()
+        d.layers.dmsdp.onFeed = { channel, text ->
+            if (channel == DmsdpChannel.CONTROL && text == "virmodem") {
+                listOf(DmsdpAction.OpenVirtualModemSpeakers, DmsdpAction.OpenVirtualModemMic)
+            } else {
+                emptyList()
+            }
+        }
+        val opened = d.data(SessionChannel.DMSDP_CONTROL, "virmodem")
+        assertEquals(
+            listOf(
+                "bind-udp VIRMODEM_SPEAKER ${Synthetic.LOCAL_IP}:${d.binds.getValue(SessionChannel.VIRMODEM_SPEAKER).localPort}",
+                "bind-udp VIRMODEM_MIC ${Synthetic.LOCAL_IP}:${d.binds.getValue(SessionChannel.VIRMODEM_MIC).localPort}",
+            ),
+            opened,
+            "下行在先、上行在后，都绑在车机地址",
+        )
+        for (channel in listOf(SessionChannel.VIRMODEM_SPEAKER, SessionChannel.VIRMODEM_MIC)) {
+            val bind = d.binds.getValue(channel)
+            // 端口绑定完成，端点进入 OPEN；假层的 ready 回调不产出额外动作。
+            assertEquals(emptyList(), d.record(d.session.onListening(bind.id, bind.localPort, d.now)))
+        }
+        return d
+    }
+
+    /** 结束时各动作的精确顺序：虚拟 Modem 两个 UDP 端点排在麦克风之后、保活与设备会话连接之前。 */
+    private fun virtualModemEndOrder(reason: String): List<String> = listOf(
+        "close VIRMODEM_SPEAKER",
+        "close VIRMODEM_MIC",
+        "close KEEPALIVE",
+        "close DMSDP_CONTROL",
+        "close DMSDP_CONTROL.listener",
+        "close DMSDP_SESSION",
+        "close DMSDP_SESSION.listener",
+        "close AUTH",
+        "close AUTH.listener",
+        "close CONTROL",
+        "close CONTROL.listener",
+        "event Ended($reason)",
+    )
+
+    @Test
+    fun virtualModemUdpEndpointsAreClosedOnLocalStop() {
+        val d = virtualModemOpened()
+        assertEquals(virtualModemEndOrder("本机停止"), d.stop())
+        assertTrue(d.session.isEnded)
+    }
+
+    @Test
+    fun virtualModemUdpEndpointsAreClosedOnKeepAliveTimeout() {
+        val d = virtualModemOpened()
+        d.layers.dmsdp.onTickHandler = { listOf(DmsdpEvent.KeepAliveTimeout(KeepAliveMode.UDP)) }
+        assertEquals(virtualModemEndOrder("设备会话保活超时（UDP）"), d.tick(200_000))
+        assertTrue(d.session.isEnded)
     }
 }

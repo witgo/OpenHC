@@ -216,6 +216,7 @@ internal class MicSession(
         if (active != null && active.parameters.dataSessionId == sessionId) {
             if (active.state == State.NEGOTIATING) {
                 note(active.parameters, "手机重复触发同一个麦克风会话，已回 200，重发能力协商")
+                pendingOptions.clear()
                 sendOptions(active)
             } else {
                 note(active.parameters, "手机重复触发同一个麦克风会话，已回 200")

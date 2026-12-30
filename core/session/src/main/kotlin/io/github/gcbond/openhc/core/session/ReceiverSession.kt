@@ -1075,6 +1075,7 @@ class ReceiverSession internal constructor(
             hisightControl, video, remote,
             audioListener?.accept, audioListener,
             micListener?.accept, micListener,
+            virmodemSpeaker, virmodemMic,
             phoneData,
             keepAlive, dmsdpControl, dmsdpControlListener, dmsdpConn, dmsdpListener,
             authConn, authListener,
@@ -1157,6 +1158,7 @@ class ReceiverSession internal constructor(
     private fun close(ep: Endpoint?, out: Out) {
         if (ep == null || ep.state == State.CLOSED) return
         ep.state = State.CLOSED
+        endpoints.remove(ep.id)
         out.add(SessionAction.Close(ep.id))
     }
 

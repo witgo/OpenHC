@@ -891,4 +891,75 @@ class SpeakerSessionTest {
         // 之后开好的端口没人要：要求关掉。
         assertIs<DmsdpAction.CloseAudioTransport>(session.audioListenersReady(40100, 0).single())
     }
+
+    /**
+     * 同一 DataSessionID 的数据连接已经建立，手机又触发同一会话的 OPTIONS：
+     * 不能重发指向旧端口的 SETUP（旧监听只接受一次），要清掉旧连接与旧 SETUP 记录并重新开监听；
+     * 新端口开好后发出的 SETUP 使用新端口，旧 CSeq 的应答不再被接受，新 CSeq 能正常应答。
+     */
+    @Test
+    fun repeatedOptionsAfterDataConnectedReopensListenerWithNewPort() {
+        val audio = AudioRecorder()
+        val session = toSetupSent(audio)
+        session.onConnected(DmsdpChannel.AUDIO, 1_150)
+        val again = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", cseq = "8"), 2_000)
+
+        assertEquals(2, again.size, "$again")
+        val reply = text(again[0])
+        assertTrue(reply.startsWith("DMSDP/1.0 200 OK") && "CSeq: 8\r\n" in reply, reply)
+        assertEquals(
+            listOf(AudioTransport.TCP),
+            again.filterIsInstance<DmsdpAction.OpenAudioListeners>().map { it.transport },
+            "旧连接已结束：重新开监听",
+        )
+        assertTrue(again.none { it is DmsdpAction.Send && text(it).startsWith("SETUP ") }, "不直接以旧端口重发 SETUP: $again")
+
+        // 旧 SETUP（CSeq 2）的记录已清掉：手机对它的应答不再归扬声器管。
+        assertIs<DmsdpEvent.UnhandledControlMessage>(
+            session.feed(DmsdpChannel.CONTROL, phone.encryptedText("DMSDP/1.0 200 OK\r\nCSeq: 2\r\n\r\n"), 2_050).single(),
+        )
+
+        // 新端口开好后发出的 SETUP 带新端口（依据 sendSetup：port 取 listenersReady 传入的新端口）。
+        val setup = session.audioListenersReady(40200, 2_100)
+        assertEquals(
+            listOf(
+                "SETUP * DMSDP/1.0\r\nServiceID: speaker1\r\nServiceType: 3\r\nDataSessionID: 77\r\nCSeq: 3\r\nSimple: 1\r\n" +
+                    "CryptoVer: 1\r\nCryptoAbility: 222\r\nCryptoAlg: aes128-ctr\r\nFillp: 0\r\nTCP: 1\r\nCodec: 1\r\n" +
+                    "Transport: RTP/AVP/UDP;unicast;client_port=40200--1\r\n\r\n",
+            ),
+            setup.map { text(it) },
+        )
+        assertEquals(listOf(40100, 40200), audio.events.filterIsInstance<AudioEvent.SetupSent>().map { it.port })
+        // 新 SETUP 的 CSeq 3 能正常应答。
+        val answer = session.feed(
+            DmsdpChannel.CONTROL,
+            phone.encryptedText("DMSDP/1.0 200 OK\r\nCSeq: 3\r\nServiceID: speaker1\r\nTransport: RTP/AVP/TCP;unicast;server_port=50000\r\n\r\n"),
+            2_150,
+        )
+        assertEquals("77", assertIs<DmsdpEvent.AudioSessionEstablished>(answer.single()).dataSessionId)
+        assertTrue(audio.only<AudioEvent.SetupAnswered>().accepted)
+    }
+
+    /**
+     * 数据连接建立后又被手机断开（同一数据会话），手机重发 OPTIONS：同样重新开监听、发新端口的 SETUP，
+     * 而不是把手机指回旧端口（旧监听已被单次接受占住）。
+     */
+    @Test
+    fun repeatedOptionsAfterDataClosedReopensListenerWithNewPort() {
+        val audio = AudioRecorder()
+        val session = toSetupSent(audio)
+        session.onConnected(DmsdpChannel.AUDIO, 1_150)
+        session.onClosed(DmsdpChannel.AUDIO, 1_300)
+
+        val again = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", cseq = "8"), 2_000)
+        assertEquals(
+            listOf(AudioTransport.TCP),
+            again.filterIsInstance<DmsdpAction.OpenAudioListeners>().map { it.transport },
+        )
+        assertTrue(again.none { it is DmsdpAction.Send && text(it).startsWith("SETUP ") }, "不直接以旧端口重发 SETUP: $again")
+
+        val setup = lastSetup(session.audioListenersReady(40200, 2_100))
+        assertTrue("client_port=40200--1" in setup && "40100" !in setup, setup)
+        assertEquals(listOf(40100, 40200), audio.events.filterIsInstance<AudioEvent.SetupSent>().map { it.port })
+    }
 }
