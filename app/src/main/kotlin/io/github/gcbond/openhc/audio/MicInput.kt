@@ -33,7 +33,13 @@ internal object MicPermission {
  */
 internal class MicInput(context: Context, private val attemptId: Int) : MicStreamListener, Closeable {
     private val app: Context = context.applicationContext ?: context
-    private val worker: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "OpenHC-Mic-$attemptId") }
+    private val worker: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OpenHC-Mic-$attemptId").apply {
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { t, e ->
+                Log.e("OpenHC-Mic", "后台线程 ${t.name} 意外退出", e)
+            }
+        }
+    }
 
     private val streams = MicStreamGate()
 

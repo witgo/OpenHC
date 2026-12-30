@@ -142,7 +142,10 @@ class WirelessController(
     private val scanPause: ScanPause? get() = (app as? OpenHcApp)?.scanPause
     private val carHotspotAuto: CarHotspotAuto? get() = (app as? OpenHcApp)?.carHotspotAuto
     private val settings = AppSettings(app)
-    private val worker = HandlerThread("OpenHC-Wireless").also { it.start() }
+    private val worker = HandlerThread("OpenHC-Wireless").also { thread ->
+        thread.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, e -> Log.e(TAG, "调度线程意外退出", e) }
+        thread.start()
+    }
     private val handler = Handler(worker.looper)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val trustDir by lazy { File(app.noBackupFilesDir, TRUST_DIR) }
@@ -208,6 +211,8 @@ class WirelessController(
 
     /** 正在等界面带到前台再拨（那 1.5 秒里别的入口不拨，免得拨成另一台）。 */
     private var waitingForUi = false
+    private var waitingForUiTask: Runnable? = null
+    private var waitingForUiResumeWired = false
     private var autoRetry: Runnable? = null
     private var lastWiredActive = false
 
@@ -254,6 +259,7 @@ class WirelessController(
      */
     fun start() = post {
         if (attempt != null) return@post
+        cancelWaitingForUi()
         cancelAutoRetry()
         begin(Kind.MANUAL, dial = manualDialTarget())
     }
@@ -275,6 +281,7 @@ class WirelessController(
 
     /** 「停止」：按顺序收尾。之后这次蓝牙连接里不再自动拨（手机蓝牙重新连上车机时再拨）。 */
     fun stop() = post {
+        cancelWaitingForUi()
         val current = attempt
         apply(WirelessSignal.StopRequested)
         if (current == null) {
@@ -342,6 +349,7 @@ class WirelessController(
 
     /** 设置里切了「只用数据线连接」：开 → 手机还没连上的无线（等扫码、在拨）立刻停，之后不做无线；关 → 刷新空闲说明。 */
     fun onWiredOnlyChanged() = post {
+        cancelWaitingForUi()
         syncBluetoothReceiver()
         cancelAutoRetry()
         if (!wirelessPrefs.wiredOnly) {
@@ -364,6 +372,7 @@ class WirelessController(
 
     /** 设置里切了「自动连接手机」。 */
     fun onConnectOnBluetoothChanged() = post {
+        cancelWaitingForUi()
         syncBluetoothReceiver()
         refreshIdleStatus("切了自动连接手机")
     }
@@ -730,6 +739,7 @@ class WirelessController(
      * 真的拨出去了同样计入冷却和这次蓝牙连接（[ReconnectTriggers.commitDial]，在 [begin] 里记）。
      */
     fun reconnectPhone(address: String, why: String) = post {
+        cancelWaitingForUi()
         beginReconnect(address, why, preemptWired = true)
     }
 
@@ -788,25 +798,53 @@ class WirelessController(
             return
         }
         Log.i(TAG, "车机主动拨手机（${MacText.mask(address)}）：$why；界面带到前台 $SURFACE_WAIT_MS 毫秒后再拨")
+        cancelWaitingForUi()
         waitingForUi = true
-        postDelayed(SURFACE_WAIT_MS) {
-            waitingForUi = false
-            when {
-                attempt != null -> {
-                    Log.i(TAG, "等界面时已经有连接在进行，不拨了")
-                    giveUp()
-                }
-                !uiVisible() -> {
-                    Log.i(TAG, "界面没能打开（多半缺悬浮窗权限或被系统拦了），这次不拨：开不了热点")
-                    setAutoHold(AutoHold.UI_NOT_SHOWN)
-                    giveUp()
-                }
-                else -> {
-                    begin(Kind.RECONNECT, reconnect = target, resumeWiredAfter = resumeWiredAfter)
-                    if (attempt == null) giveUp()
+        waitingForUiResumeWired = resumeWiredAfter
+        val task = object : Runnable {
+            override fun run() {
+                waitingForUiTask = null
+                if (!waitingForUi) return
+                waitingForUi = false
+                waitingForUiResumeWired = false
+                try {
+                    when {
+                        attempt != null -> {
+                            Log.i(TAG, "等界面时已经有连接在进行，不拨了")
+                            giveUp()
+                        }
+                        !uiVisible() -> {
+                            Log.i(TAG, "界面没能打开（多半缺悬浮窗权限或被系统拦了），这次不拨：开不了热点")
+                            setAutoHold(AutoHold.UI_NOT_SHOWN)
+                            giveUp()
+                        }
+                        else -> {
+                            begin(Kind.RECONNECT, reconnect = target, resumeWiredAfter = resumeWiredAfter)
+                            if (attempt == null) giveUp()
+                        }
+                    }
+                    syncHotspotStandby()
+                } catch (e: Exception) {
+                    Log.e(TAG, "等待界面后的拨号任务出错", e)
                 }
             }
-            syncHotspotStandby()
+        }
+        waitingForUiTask = task
+        handler.postDelayed(task, SURFACE_WAIT_MS)
+    }
+
+    /** 用户停止、切换设置或开始其它操作时取消等待界面的延时拨号，避免过一会儿又被拨起来。 */
+    private fun cancelWaitingForUi() {
+        val task = waitingForUiTask ?: return
+        waitingForUiTask = null
+        if (!waitingForUi) return
+        waitingForUi = false
+        handler.removeCallbacks(task)
+        val resumeWired = waitingForUiResumeWired
+        waitingForUiResumeWired = false
+        if (resumeWired) {
+            Log.i(TAG, "取消等界面拨号，让有线回到等插线")
+            resumeWiredWaiting()
         }
     }
 
@@ -1368,6 +1406,10 @@ class WirelessController(
     }
 
     private fun post(block: () -> Unit) {
+        if (!worker.isAlive) {
+            Log.e(TAG, "调度线程已退出，任务无法执行")
+            return
+        }
         handler.post {
             try {
                 block()
@@ -1381,16 +1423,6 @@ class WirelessController(
                 }
             }
         }
-    }
-
-    private fun postDelayed(delayMs: Long, block: () -> Unit) {
-        handler.postDelayed({
-            try {
-                block()
-            } catch (e: Exception) {
-                Log.e(TAG, "定时任务出错", e)
-            }
-        }, delayMs)
     }
 
     /**

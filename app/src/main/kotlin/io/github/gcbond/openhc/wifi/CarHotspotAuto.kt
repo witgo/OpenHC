@@ -71,7 +71,11 @@ class CarHotspotAuto(
                 done.countDown()
             }
         }
-        if (done.await(waitMillis, TimeUnit.MILLISECONDS)) return result
+        try {
+            if (done.await(waitMillis, TimeUnit.MILLISECONDS)) return result
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         state.compareAndSet(QUEUED, ABANDONED)
         return AdbSwitchResult.FAILED
     }

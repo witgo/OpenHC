@@ -71,8 +71,7 @@ internal class WirelessSettingsState(context: Context) {
     fun changeWirelessMode(mode: Int) {
         wifiDirect = mode == 1
         carHotspot = mode == 2
-        prefs.wifiDirect = wifiDirect
-        prefs.carHotspot = carHotspot
+        prefs.setWirelessMode(wifiDirect, carHotspot)
     }
 
     fun changeCarHotspotName(value: String) {

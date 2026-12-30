@@ -1,8 +1,8 @@
 package io.github.gcbond.openhc.wifi
 
 import android.content.Context
-import android.util.Log
 import io.github.gcbond.openhc.core.common.adb.AdbAuth
+import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.core.common.adb.AdbClient
 import java.io.BufferedInputStream
 import java.io.File
@@ -146,7 +146,12 @@ internal class LocalAdbRunner(context: Context, private val helper: AdbHelper, p
 /** 单个后台线程（守护线程）。 */
 internal class ExecutorWorker(private val name: String) : AdbWorker {
     private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, name).apply { isDaemon = true }
+        Thread(r, name).apply {
+            isDaemon = true
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { t, e ->
+                Log.e(name, "后台线程 ${t.name} 意外退出", e)
+            }
+        }
     }
 
     override fun execute(task: () -> Unit) {

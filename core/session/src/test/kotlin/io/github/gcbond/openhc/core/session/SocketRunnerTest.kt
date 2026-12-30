@@ -2,6 +2,7 @@ package io.github.gcbond.openhc.core.session
 
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -13,6 +14,7 @@ import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -1114,6 +1116,91 @@ class SocketRunnerTest {
         val ended = events.filterIsInstance<SessionEvent.Ended>()
         assertEquals(1, ended.size, events.toString())
         assertEquals(EndReason.LocalStop, ended.single().reason)
+    }
+
+    /** 取输出流时抛运行时异常的 socket，用来触发写线程的 Throwable 兜底分支。 */
+    private class FailingOutputSocket(private val real: Socket) : Socket() {
+        override fun getOutputStream(): OutputStream = throw IllegalStateException("写流坏了")
+        override fun getInputStream(): InputStream = real.getInputStream()
+        override fun close() = real.close()
+        override fun isClosed(): Boolean = real.isClosed
+    }
+
+    private fun replaceConnectionSocket(runner: SocketRunner, id: Int) {
+        val lockField = SocketRunner::class.java.getDeclaredField("lock").apply { isAccessible = true }
+        val resourcesField = SocketRunner::class.java.getDeclaredField("resources").apply { isAccessible = true }
+        synchronized(lockField.get(runner)) {
+            val resources = resourcesField.get(runner) as Map<*, *>
+            val connection = resources[id]!!
+            val socketField = connection.javaClass.getDeclaredField("socket").apply { isAccessible = true }
+            val real = socketField.get(connection) as Socket
+            socketField.set(connection, FailingOutputSocket(real))
+        }
+    }
+
+    /**
+     * 用例描述：写线程遇到运行时异常（不是 IOException）时向会话报告写失败并关闭连接，线程不静默退出
+     * 预制条件：SocketRunner 连接本机回环的临时服务端；写线程启动时把连接的 socket 换成取输出流会抛 IllegalStateException 的桩
+     * 输入参数：连接建立后写线程立即取输出流失败
+     * 预期结果：会话收到 onIoError("写失败：IllegalStateException：写流坏了")并结束；对端读到连接关闭；无线程残留
+     *
+     * Given：
+     *  1. 回环上临时服务端等待连接
+     *  2. 会话启动时主动连接，onThreadStart 在写线程启动前替换 socket
+     * When：
+     *  执行：等待写线程失败并结束会话
+     * Then：
+     *  1. 错误消息精确匹配"写失败：IllegalStateException：写流坏了"
+     *  2. 会话调用序列为 start、connected 1、error 1，事件以 Ended(LocalStop) 结束
+     *  3. 对端读到连接结束，runner 终止且无线程残留
+     */
+    @Test
+    fun writerRuntimeExceptionIsReportedAndClosesConnection() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { phone ->
+            val session = ScriptedSession()
+            val error = Box<String>()
+            val connected = CountDownLatch(1)
+            session.onStart = { listOf(SessionAction.Connect(1, SessionChannel.VIDEO, "127.0.0.1", phone.localPort)) }
+            session.onConnect = { connected.countDown(); emptyList() }
+            session.onError = { _, message ->
+                error.set(message)
+                session.end()
+            }
+            val videoStarts = AtomicInteger()
+            val runnerRef = AtomicReference<SocketRunner>()
+            val runner = SocketRunner(
+                session,
+                { events += it },
+                SocketRunner.Options(
+                    threadName = prefix,
+                    onThreadStart = { channel ->
+                        if (channel == SessionChannel.VIDEO && videoStarts.incrementAndGet() == 2) {
+                            replaceConnectionSocket(runnerRef.get(), 1)
+                            // 等协议线程先处理 Connected，保证调用顺序确定。
+                            connected.await(5, TimeUnit.SECONDS)
+                        }
+                    },
+                ),
+            )
+            runnerRef.set(runner)
+            runners += runner
+            runner.start()
+            phone.accept().use { peer ->
+                peer.soTimeout = 5_000
+                assertTrue(runner.awaitTermination(5_000))
+                val read = try {
+                    peer.getInputStream().read()
+                } catch (e: java.net.SocketException) {
+                    -1
+                }
+                assertEquals(-1, read, "写线程失败后连接被关闭")
+            }
+            assertEquals("写失败：IllegalStateException：写流坏了", error.get())
+            assertEquals(listOf("start", "connected 1", "error 1"), session.calls)
+            assertNull(runner.failure)
+            assertEquals(EndReason.LocalStop, (events.last() as SessionEvent.Ended).reason)
+            assertNoThreadsLeft()
+        }
     }
 
     private companion object {

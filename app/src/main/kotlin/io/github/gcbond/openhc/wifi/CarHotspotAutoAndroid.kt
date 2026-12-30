@@ -1,8 +1,8 @@
 package io.github.gcbond.openhc.wifi
 
 import android.content.Context
-import android.util.Log
 import androidx.core.content.edit
+import io.github.gcbond.openhc.platform.log.Log
 
 /** 「自动打开车机热点」的开关和待关闭记号（单独一个 SharedPreferences 文件）。 */
 class CarHotspotAutoPreferences(context: Context) : PendingJournal {
@@ -26,8 +26,8 @@ class CarHotspotAutoPreferences(context: Context) : PendingJournal {
 }
 
 internal fun createCarHotspotAuto(context: Context): CarHotspotAuto = CarHotspotAuto(
-    runner = LocalAdbRunner(context, HotspotSwitchCommand.helper, "CarHotspotAuto"),
+    runner = LocalAdbRunner(context, HotspotSwitchCommand.helper, "OpenHC-CarHotspotAuto"),
     journal = CarHotspotAutoPreferences(context),
-    worker = ExecutorWorker("openhc-car-hotspot-auto"),
-    log = { Log.i("CarHotspotAuto", it) },
+    worker = ExecutorWorker("OpenHC-CarHotspotAuto-w"),
+    log = { Log.i("OpenHC-CarHotspotAuto", it) },
 )

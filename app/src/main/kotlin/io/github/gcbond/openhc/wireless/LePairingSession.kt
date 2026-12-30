@@ -372,7 +372,12 @@ internal object LePairingNames {
     private var waitingForBluetooth = false
 
     private val writer = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "OpenHC-LePairNames").apply { isDaemon = true }
+        Thread(r, "OpenHC-LePairNames").apply {
+            isDaemon = true
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { t, e ->
+                Log.e("OpenHC-LePair", "后台线程 ${t.name} 意外退出", e)
+            }
+        }
     }
     private val main = Handler(Looper.getMainLooper())
 

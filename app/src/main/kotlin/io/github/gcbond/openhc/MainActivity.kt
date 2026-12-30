@@ -101,10 +101,14 @@ class MainActivity : ComponentActivity() {
     private val wirelessStart = WirelessStartFlow(this) { (application as OpenHcApp).wireless }
 
     private val notificationPermission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { askNextPermission() }
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            if (isFinishing || isDestroyed) return@registerForActivityResult
+            askNextPermission()
+        }
 
     private val micPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (isFinishing || isDestroyed) return@registerForActivityResult
             if (!granted) {
                 Log.i(TAG, "用户没有给录音权限：这次不声明车机麦克风")
                 Toast.makeText(this, R.string.mic_permission_denied, Toast.LENGTH_LONG).show()
@@ -113,6 +117,7 @@ class MainActivity : ComponentActivity() {
         }
 
     private val vpnConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (isFinishing || isDestroyed) return@registerForActivityResult
         val kind = pendingStart
         pendingStart = null
         if (kind == null) return@registerForActivityResult
@@ -124,12 +129,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 记录窗口尺寸的监听；onDestroy 时移除，避免销毁后还回调。 */
+    private val layoutListener = android.view.View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        recordWindowArea()
+    }
+
     override fun onResume() {
         super.onResume()
         CarHome.attach(this)
         io.github.gcbond.openhc.mirror.MirrorSystemBars.attach(window)
         // 用主窗口量系统栏。悬浮窗只能拿到与自己相交的部分，移到状态栏下方后顶部插入量会变成零。
         window.decorView.post {
+            if (isFinishing || isDestroyed) return@post
             val insets = androidx.core.view.ViewCompat.getRootWindowInsets(window.decorView) ?: return@post
             val top = insets.getInsetsIgnoringVisibility(
                 androidx.core.view.WindowInsetsCompat.Type.statusBars() or
@@ -229,7 +240,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         // 窗口大小变了（车机切分屏、转屏、系统栏增减）就重新记一次；投屏页自己的布局由投屏视图实测。
-        window.decorView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> recordWindowArea() }
+        window.decorView.addOnLayoutChangeListener(layoutListener)
         if (savedInstanceState == null) handleLaunch(intent)
     }
 
@@ -237,8 +248,16 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         ContextCompat.registerReceiver(this, usbAttached, IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED), ContextCompat.RECEIVER_NOT_EXPORTED)
         // 回到前台时手机插着：当作刚插上。还没同意过 VPN 授权时不自动弹授权框（拒绝后回到前台会一直弹），等用户点首页的按钮。
-        controller.startIfPlugged { if (VpnConsent.isGranted(this)) requestStart(StartKind.PLUGGED) }
+        controller.startIfPlugged {
+            if (isFinishing || isDestroyed) return@startIfPlugged
+            if (VpnConsent.isGranted(this)) requestStart(StartKind.PLUGGED)
+        }
         (application as? OpenHcApp)?.onAppForeground()
+    }
+
+    override fun onDestroy() {
+        window.decorView.removeOnLayoutChangeListener(layoutListener)
+        super.onDestroy()
     }
 
     override fun onStop() {
@@ -348,24 +367,42 @@ class MainActivity : ComponentActivity() {
 
     /** 开始前的运行时权限按顺序问，每样只自动问一次；问完（同意与否）接着 [continueStart]。 */
     private fun askNextPermission() {
+        if (isFinishing || isDestroyed) {
+            pendingStart = null
+            return
+        }
         if (pendingStart == null) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !settings.notificationPermissionAsked &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             settings.notificationPermissionAsked = true
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            try {
+                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "打不开通知权限申请：${e.javaClass.simpleName}")
+                askNextPermission()
+            }
             return
         }
         val audio = AudioPreferences(this)
         if (audio.micEnabled && !audio.micPermissionAsked && !MicPermission.granted(this)) {
             audio.micPermissionAsked = true
-            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+            try {
+                micPermission.launch(Manifest.permission.RECORD_AUDIO)
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "打不开录音权限申请：${e.javaClass.simpleName}")
+                askNextPermission()
+            }
             return
         }
         continueStart()
     }
 
     private fun continueStart() {
+        if (isFinishing || isDestroyed) {
+            pendingStart = null
+            return
+        }
         val kind = pendingStart ?: return
         when (val consent = VpnConsent.check(this)) {
             VpnConsent.Status.Granted -> {
@@ -377,6 +414,10 @@ class MainActivity : ComponentActivity() {
             } catch (e: ActivityNotFoundException) {
                 pendingStart = null
                 controller.reportBlocked(Notice.VpnUnavailable(getString(R.string.vpn_dialog_missing)))
+            } catch (e: RuntimeException) {
+                pendingStart = null
+                Log.w(TAG, "打不开 VPN 授权界面：${e.javaClass.simpleName}：${e.message}")
+                controller.reportBlocked(Notice.VpnUnavailable(getString(R.string.vpn_dialog_missing)))
             }
             is VpnConsent.Status.Unavailable -> {
                 pendingStart = null
@@ -386,6 +427,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun dispatch(kind: StartKind) {
+        if (isFinishing || isDestroyed) return
         // 无线还在等手机的话先让出：真插线时扫码等待、车机在拨也让；点开始、开机等插线时只让自动进入的等回连。
         (application as? OpenHcApp)?.wirelessIfCreated?.yieldToWired(plugged = kind == StartKind.PLUGGED)
         when (kind) {

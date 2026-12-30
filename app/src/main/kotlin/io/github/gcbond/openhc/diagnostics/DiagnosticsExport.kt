@@ -140,6 +140,7 @@ internal object DiagnosticsExport {
             "开机自动打开" to yesNo(BootStart.isEnabled(app)),
             "悬浮窗权限" to yesNo(BootStart.canDrawOverlays(app)),
             "无线缺的权限" to if (missing.isEmpty()) "无" else missing.joinToString("、") { it.substringAfterLast('.') },
+            "日志写盘失败" to LogRecorder.writeFailures().let { if (it == 0L) "无" else "${it} 次" },
         )
     }
 

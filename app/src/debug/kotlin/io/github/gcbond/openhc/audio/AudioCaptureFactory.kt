@@ -1,7 +1,7 @@
 package io.github.gcbond.openhc.audio
 
 import android.content.Context
-import android.util.Log
+import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.core.common.toHex
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioEvent
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamInfo

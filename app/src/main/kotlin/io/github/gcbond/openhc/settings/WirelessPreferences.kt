@@ -63,6 +63,14 @@ class WirelessPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_CAR_HOTSPOT, false)
         set(value) = prefs.edit { putBoolean(KEY_CAR_HOTSPOT, value) }
 
+    /** 一次原子写入无线方式的两个互斥开关，避免分两次写时进程中断留下矛盾配置。 */
+    fun setWirelessMode(wifiDirect: Boolean, carHotspot: Boolean) {
+        prefs.edit {
+            putBoolean(KEY_WIFI_DIRECT, wifiDirect)
+            putBoolean(KEY_CAR_HOTSPOT, carHotspot)
+        }
+    }
+
     /** 车机自带热点的名称（车主填的，原样）。 */
     var carHotspotName: String
         get() = prefs.getString(KEY_CAR_HOTSPOT_NAME, null).orEmpty()

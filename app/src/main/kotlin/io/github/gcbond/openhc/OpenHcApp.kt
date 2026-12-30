@@ -19,6 +19,7 @@ import io.github.gcbond.openhc.wifi.createScanPause
 import io.github.gcbond.openhc.wireless.WirelessController
 import io.github.gcbond.openhc.settings.SettingsRepository
 import io.github.gcbond.openhc.settings.WirelessPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import io.github.gcbond.openhc.wireless.WirelessUiState
 import io.github.gcbond.openhc.platform.media.VideoDecoder
@@ -41,6 +42,11 @@ class OpenHcApp : Application() {
     val wirelessDecoder: StateFlow<VideoDecoder?> get() = wirelessStateHolder.decoder
     val wirelessTouchResets: StateFlow<Int> get() = wirelessStateHolder.touchResets
 
+    private val mutableWirelessController = MutableStateFlow<WirelessController?>(null)
+
+    /** 无线控制器创建后对外发布，界面（如 WiFi 恢复提示卡片）据此可观察地重建；未创建时为 null。 */
+    internal val wirelessController: StateFlow<WirelessController?> = mutableWirelessController
+
     private val wirelessLazy = lazy {
         WirelessController(
             this,
@@ -54,6 +60,7 @@ class OpenHcApp : Application() {
             phoneOnCable = { BootStart.phonePlugged(this) },
             stateHolder = wirelessStateHolder,
         ).also { controller ->
+            mutableWirelessController.value = controller
             wirelessMirror = MirrorHost(
                 this, controller.state.map { it.projection }, controller.decoder, controller.touchResets,
                 controller::sendInput, controller::sendMirror, controller::stop,

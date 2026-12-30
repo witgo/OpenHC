@@ -7,7 +7,7 @@ import android.content.ContextWrapper
 import android.graphics.Color
 import android.os.Looper
 import android.util.AttributeSet
-import android.util.Log
+import io.github.gcbond.openhc.platform.log.Log
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder

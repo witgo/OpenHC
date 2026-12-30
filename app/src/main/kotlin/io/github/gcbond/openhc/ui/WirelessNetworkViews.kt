@@ -77,8 +77,10 @@ internal fun wirelessNetworkText(state: WirelessUiState, wireless: WirelessSetti
 @Composable
 internal fun WifiRestoreCard(modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val wireless = remember(context) { (context.applicationContext as? OpenHcApp)?.wirelessIfCreated } ?: return
-    val needed by wireless.wifiRestore.needsUser.collectAsState()
+    val app = context.applicationContext as? OpenHcApp ?: return
+    val wireless by app.wirelessController.collectAsState()
+    val controller = wireless ?: return
+    val needed by controller.wifiRestore.needsUser.collectAsState()
     if (!needed) return
     CardBox(modifier.fillMaxWidth(), color = Palette.WarnBackground, border = Palette.WarnBorder) {
         Text(stringResource(R.string.wireless_restore_title), style = UiType.status, color = Palette.Warn)
@@ -97,7 +99,7 @@ internal fun WifiRestoreCard(modifier: Modifier = Modifier) {
                 PillButton(stringResource(R.string.wireless_restore_open_panel), { openWifi(context, panel = true) })
             }
             PillButton(stringResource(R.string.wireless_restore_open_settings), { openWifi(context, panel = false) }, primary = false)
-            PillButton(stringResource(R.string.wireless_restore_dismiss), { wireless.wifiRestore.dismiss() }, primary = false)
+            PillButton(stringResource(R.string.wireless_restore_dismiss), { controller.wifiRestore.dismiss() }, primary = false)
         }
     }
 }

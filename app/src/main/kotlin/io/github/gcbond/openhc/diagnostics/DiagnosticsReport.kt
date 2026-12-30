@@ -35,7 +35,6 @@ internal object DiagnosticsReport {
 
     private fun legacyPayload(line: String): Boolean =
         "认证应答的车机信息：" in line ||
-            "窗口收到按键 " in line ||
             ("手机音频焦点（" in line && "字节：" in line) ||
             ("WifiCapability(" in line && ("原文 " in line || "其他 tag=" in line)) ||
             ("字节=" in line && ("原始前 " in line || "载荷前 " in line || "分帧识别不出来" in line)) ||

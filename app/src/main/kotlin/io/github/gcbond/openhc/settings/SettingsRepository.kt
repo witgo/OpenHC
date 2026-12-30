@@ -53,7 +53,12 @@ class SettingsRepository(context: Context) {
     val state: StateFlow<SettingsSnapshot> = mutableState.asStateFlow()
 
     private val worker = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "OpenHC-Settings").apply { isDaemon = true }
+        Thread(r, "OpenHC-Settings").apply {
+            isDaemon = true
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { t, e ->
+                Log.e("OpenHC-Settings", "后台线程 ${t.name} 意外退出", e)
+            }
+        }
     }
 
     /** 启动时在后台读一遍；不阻塞调用线程。 */

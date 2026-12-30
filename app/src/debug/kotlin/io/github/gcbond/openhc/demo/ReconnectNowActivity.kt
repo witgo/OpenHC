@@ -5,7 +5,7 @@ import android.bluetooth.BluetoothManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import io.github.gcbond.openhc.platform.log.Log
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import io.github.gcbond.openhc.OpenHcApp

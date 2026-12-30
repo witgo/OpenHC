@@ -1,5 +1,7 @@
 package io.github.gcbond.openhc.wifi
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -199,6 +201,47 @@ class CarHotspotAutoTest {
         queued.forEach { it() }
         assertTrue(calls.isEmpty())
         assertFalse(journal.pending)
+    }
+
+    @Test
+    fun interruptedOpenRestoresFlagAndAbandonsQueuedTask() {
+        val queued = ArrayList<() -> Unit>()
+        val tasksQueued = CountDownLatch(1)
+        val logs = ArrayList<String>()
+        val slow = CarHotspotAuto(
+            runner = { command, _ -> calls += command; AdbSwitchResult.DONE },
+            journal = journal,
+            worker = object : AdbWorker {
+                override fun execute(task: () -> Unit) {
+                    synchronized(queued) { queued += task }
+                    tasksQueued.countDown()
+                }
+                override fun schedule(delayMillis: Long, task: () -> Unit): () -> Unit = {}
+            },
+            log = { logs += it },
+        )
+        var result: AdbSwitchResult? = null
+        var interruptedFlag = false
+        val waiter = Thread {
+            result = slow.open(1, waitMillis = 60_000)
+            interruptedFlag = Thread.currentThread().isInterrupted
+        }
+        waiter.start()
+        assertTrue(tasksQueued.await(5, TimeUnit.SECONDS), "打开任务没有排队")
+        waiter.interrupt()
+        waiter.join(5_000)
+        assertFalse(waiter.isAlive, "open 在中断后应马上返回")
+        assertEquals(AdbSwitchResult.FAILED, result)
+        assertTrue(interruptedFlag, "必须恢复中断标记")
+        assertTrue(calls.isEmpty(), "中断后不应执行打开命令：$calls")
+        assertFalse(journal.pending, "中断时还没开始打开，不应留下待关闭记号")
+
+        val tasks = synchronized(queued) { queued.toList() }
+        tasks.forEach { it() }
+        assertTrue(calls.isEmpty(), "已放弃的排队任务不能再打开热点：$calls")
+        assertFalse(journal.pending, "被放弃的任务不能落盘记号")
+        assertEquals(CarHotspotAuto.Phase.IDLE, slow.status.value.phase)
+        assertTrue(logs.any { "已经不等了" in it }, logs.toString())
     }
 
     @Test

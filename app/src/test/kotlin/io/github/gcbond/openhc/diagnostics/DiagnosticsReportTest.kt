@@ -37,7 +37,6 @@ class DiagnosticsReportTest {
     fun oldLogsCannotReintroduceRawProtocolValuesWhenExported() {
         val legacy = listOf(
             "认证应答的车机信息：private",
-            "窗口收到按键 42（KEYCODE_private）按下",
             "分帧识别成功：原始前 7 字节=private，载荷前 7 字节=private",
             "分帧识别不出来：格式错误；前 7 字节=private",
             "WifiCapability(其他 tag={8=private})",
@@ -51,6 +50,17 @@ class DiagnosticsReportTest {
         for (line in legacy) assertFalse("private" in DiagnosticsReport.redact("OpenHC: $line"))
         val summary = "UnhandledDeviceData(module=1, type=17, 7 字节)"
         assertEquals(summary, DiagnosticsReport.redact(summary))
+    }
+
+    @Test
+    fun currentMediaKeyLogLinesAreKeptWhenExported() {
+        val current = "01-02 03:04:05.678  4321  4400 I OpenHC-Keys: 窗口收到按键 42（KEYCODE_MEDIA_PLAY）按下"
+        assertEquals(current, DiagnosticsReport.redact(current))
+        val plain = "OpenHC: 窗口收到按键 42（KEYCODE_MEDIA_PLAY）按下"
+        assertEquals(plain, DiagnosticsReport.redact(plain))
+        // 旧格式的其他行仍然省略，不因放开按键日志而回退。
+        val oldWifi = "OpenHC: WifiCapability(其他 tag={8=private})"
+        assertEquals("（已省略旧版协议详情）", DiagnosticsReport.redact(oldWifi))
     }
 
     @Test
@@ -116,6 +126,25 @@ class DiagnosticsReportTest {
             "===== 01-02 03:04:05.678 OpenHC 诊断记录：进程 4321 开始记录 =====",
         )
         for (line in kept) assertFalse(DiagnosticsReport.writtenDirectly(line), line)
+    }
+
+    @Test
+    fun newOpenHcTagPrefixesCountAsWrittenDirectly() {
+        val tags = listOf(
+            "OpenHC-CarHotspotAuto",
+            "OpenHC-ScanPause",
+            "OpenHC-Projection",
+            "OpenHC-CarHome",
+            "OpenHC-Adb",
+        )
+        for (tag in tags) {
+            val line = DiagnosticsReport.ownLines("01-02 03:04:05.678", 4321, 4400, 4, tag, "状态", null).single()
+            assertTrue(DiagnosticsReport.writtenDirectly(line), tag)
+            assertTrue(DiagnosticsReport.fromProcess(line, "4321"), tag)
+        }
+        // 系统权限拒绝记录借用线程名当标签，仍照记。
+        val audit = "01-02 03:04:05.678  4321  4321 I OpenHC-CarHotspotAuto: type=1400 audit(0.0:101): avc:  denied  { read }"
+        assertFalse(DiagnosticsReport.writtenDirectly(audit))
     }
 
     @Test

@@ -32,9 +32,10 @@ import kotlin.concurrent.withLock
  * - 启动时把系统崩溃缓冲里本应用的记录（上次崩溃的堆栈）存进 [CRASH]。
  *
  * 线程：两个后台线程（写文件、读 `logcat`）；[flush] 和读文件的方法可在任意线程调。目录和文件由后台线程首次写入时创建，
- * 不在主线程做 I/O；`logcat` 读到的系统日志也排进同一个有界队列，由写文件线程统一按批写、每批 flush 一次。
+ * 不在主线程做 I/O；`logcat` 读到的系统日志排在独立配额的系统队列，应用自己的日志和错误级日志各有队列，
+ * 由写文件线程统一按批写、每批 flush 一次；系统日志刷屏不会把应用自己的日志挤掉。
  * 锁的顺序：先 [fileLock] 再 [queueLock]；打日志的线程只拿 [queueLock]。所有排队的行（含诊断记录自己的标记行）
- * 都在持有 [fileLock] 时整批取出写掉，所以按排队的先后写进文件。
+ * 都在持有 [fileLock] 时整批取出写掉。
  */
 internal object LogRecorder {
     private const val TAG = "OpenHC-Diag"
@@ -48,7 +49,15 @@ internal object LogRecorder {
     private const val RESTART_DELAY_MS = 5_000L
 
     /** 还没写进文件的自己的日志最多攒这么多行。 */
-    private const val MAX_QUEUED_LINES = 2_000
+    private const val MAX_OWN_QUEUED_LINES = 2_000
+
+    /** 系统 logcat 单独配额，避免刷屏挤掉应用自己的日志。 */
+    private const val MAX_SYSTEM_QUEUED_LINES = 1_000
+
+    /** 错误级日志单独配额，普通队列满时仍尽量保留关键错误。 */
+    private const val MAX_CRITICAL_QUEUED_LINES = 200
+
+    private const val PRIORITY_ERROR = 6
 
     private val fileLock = Any()
     private val queueLock = ReentrantLock()
@@ -62,8 +71,15 @@ internal object LogRecorder {
     private var written = 0L
 
     // 以下由 queueLock 保护。
-    private var queued = ArrayList<String>()
-    private var dropped = 0
+    private var queuedOwn = ArrayList<String>()
+    private var queuedSystem = ArrayList<String>()
+    private var queuedCritical = ArrayList<String>()
+    private var droppedOwn = 0
+    private var droppedSystem = 0
+    private var droppedCritical = 0
+
+    /** 写盘/刷盘/滚动失败的累计次数，供导出摘要显示日志可能不完整。 */
+    private val writeFailures = java.util.concurrent.atomic.AtomicLong()
 
     private val pid = Process.myPid()
 
@@ -76,8 +92,18 @@ internal object LogRecorder {
         // 先接上自己的日志，之后打的每一行都不再依赖 logcat。
         Log.sink = Log.Sink { priority, tag, message, error -> enqueue(priority, tag, message, error) }
         mark("进程 $pid 开始记录")
-        Thread({ writerLoop() }, "OpenHC-LogWriter").apply { isDaemon = true }.start()
-        Thread({ logcatLoop() }, "OpenHC-LogRecorder").apply { isDaemon = true }.start()
+        Thread({ writerLoop() }, "OpenHC-LogWriter").apply {
+            isDaemon = true
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { t, e ->
+                Log.e(TAG, "后台线程 ${t.name} 意外退出", e)
+            }
+        }.start()
+        Thread({ logcatLoop() }, "OpenHC-LogRecorder").apply {
+            isDaemon = true
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { t, e ->
+                Log.e(TAG, "后台线程 ${t.name} 意外退出", e)
+            }
+        }.start()
     }
 
     /** 现有的日志文件，旧的在前。 */
@@ -102,31 +128,40 @@ internal object LogRecorder {
     private fun enqueue(priority: Int, tag: String, message: String, error: Throwable?) {
         val stack = error?.stackTraceToString()
         val lines = DiagnosticsReport.ownLines(now(), pid, Process.myTid(), priority, tag, message, stack)
-        enqueueLines(lines)
+        enqueueOwn(lines, critical = priority >= PRIORITY_ERROR)
     }
 
-    private fun enqueueLines(lines: List<String>) {
+    private fun enqueueOwn(lines: List<String>, critical: Boolean = false) {
         queueLock.withLock {
-            if (queued.size + lines.size > MAX_QUEUED_LINES) {
-                dropped += lines.size
+            if (critical) {
+                if (queuedCritical.size + lines.size > MAX_CRITICAL_QUEUED_LINES) {
+                    droppedCritical += lines.size
+                } else {
+                    queuedCritical.addAll(lines)
+                }
+            } else if (queuedOwn.size + lines.size > MAX_OWN_QUEUED_LINES) {
+                droppedOwn += lines.size
             } else {
-                queued.addAll(lines)
+                queuedOwn.addAll(lines)
             }
             queueNotEmpty.signal()
         }
     }
 
-    /** 读 logcat 的线程把系统日志也排进同一个有界队列，由写文件线程统一写、按批 flush。 */
+    /** 读 logcat 的线程把系统日志排进独立配额的队列，由写文件线程统一写、按批 flush。 */
     private fun enqueueRaw(line: String) {
         queueLock.withLock {
-            if (queued.size + 1 > MAX_QUEUED_LINES) {
-                dropped++
+            if (queuedSystem.size + 1 > MAX_SYSTEM_QUEUED_LINES) {
+                droppedSystem++
             } else {
-                queued.add(line)
+                queuedSystem.add(line)
             }
             queueNotEmpty.signal()
         }
     }
+
+    /** 已经发生的日志写盘/刷盘/滚动失败次数（导出摘要用）。 */
+    fun writeFailures(): Long = writeFailures.get()
 
     /** 写文件线程：首次先开目录和文件（不在主线程做 I/O），之后有新行就写，写完一批 flush 一次。 */
     private fun writerLoop() {
@@ -134,31 +169,62 @@ internal object LogRecorder {
         while (true) {
             try {
                 queueLock.withLock {
-                    while (queued.isEmpty() && dropped == 0) queueNotEmpty.await()
+                    while (queuesEmptyLocked() && droppedTotalLocked() == 0) queueNotEmpty.await()
                 }
             } catch (e: InterruptedException) {
                 return
             }
-            synchronized(fileLock) {
-                ensureOpen()
-                writeQueued()
-                flushQuietly()
+            try {
+                synchronized(fileLock) {
+                    ensureOpen()
+                    writeQueued()
+                    flushQuietly()
+                }
+            } catch (e: RuntimeException) {
+                // 写文件线程不能因为意外异常静默退出，否则之后所有日志都写不进诊断文件。
+                writeFailures.incrementAndGet()
+                try {
+                    Thread.sleep(100)
+                } catch (ie: InterruptedException) {
+                    return
+                }
             }
         }
     }
 
-    /** 调用时持有 [fileLock]：把队列里的行整批取出来写掉，保证先排队的先写。 */
+    private fun queuesEmptyLocked(): Boolean =
+        queuedOwn.isEmpty() && queuedSystem.isEmpty() && queuedCritical.isEmpty()
+
+    private fun droppedTotalLocked(): Int = droppedOwn + droppedSystem + droppedCritical
+
+    /** 调用时持有 [fileLock]：把各队列的行整批取出来写掉，关键错误优先。 */
     private fun writeQueued() {
-        val batch: List<String>
-        val lost: Int
+        val own: List<String>
+        val system: List<String>
+        val critical: List<String>
+        val lostOwn: Int
+        val lostSystem: Int
+        val lostCritical: Int
         queueLock.withLock {
-            batch = queued
-            lost = dropped
-            queued = ArrayList()
-            dropped = 0
+            own = queuedOwn
+            queuedOwn = ArrayList()
+            system = queuedSystem
+            queuedSystem = ArrayList()
+            critical = queuedCritical
+            queuedCritical = ArrayList()
+            lostOwn = droppedOwn
+            droppedOwn = 0
+            lostSystem = droppedSystem
+            droppedSystem = 0
+            lostCritical = droppedCritical
+            droppedCritical = 0
         }
-        if (lost > 0) writeLine(markLine("写文件跟不上，丢了 $lost 行日志"))
-        for (line in batch) writeLine(line)
+        if (lostOwn > 0 || lostSystem > 0 || lostCritical > 0) {
+            writeLine(markLine("写文件跟不上，丢了自己的 $lostOwn 行、系统日志 $lostSystem 行，其中关键错误 $lostCritical 行"))
+        }
+        for (line in critical) writeLine(line)
+        for (line in own) writeLine(line)
+        for (line in system) writeLine(line)
     }
 
     private fun logcatLoop() {
@@ -166,7 +232,11 @@ internal object LogRecorder {
         saveCrashBuffer()
         var restarts = 0
         while (true) {
-            val why = pump(tailOnly = restarts > 0)
+            val why = try {
+                pump(tailOnly = restarts > 0)
+            } catch (e: RuntimeException) {
+                "处理出错：${e.javaClass.simpleName}"
+            }
             if (restarts >= MAX_RESTARTS) {
                 mark("读系统日志的 logcat 退出了（$why），已经重启 $MAX_RESTARTS 次，不再读（OpenHC 自己的日志照记）")
                 return
@@ -207,6 +277,8 @@ internal object LogRecorder {
             }
         } catch (e: IOException) {
             return "读失败：${e.message}"
+        } catch (e: RuntimeException) {
+            return "处理出错：${e.javaClass.simpleName}"
         } finally {
             process.destroy()
         }
@@ -214,7 +286,7 @@ internal object LogRecorder {
     }
 
     /** 诊断记录自己的标记行，和自己的日志一起排队。 */
-    private fun mark(text: String) = enqueueLines(listOf(markLine(text)))
+    private fun mark(text: String) = enqueueOwn(listOf(markLine(text)))
 
     private fun markLine(text: String): String = "===== ${now()} OpenHC 诊断记录：$text ====="
 
@@ -237,7 +309,7 @@ internal object LogRecorder {
         try {
             writer?.flush()
         } catch (e: IOException) {
-            // 下次再试。
+            writeFailures.incrementAndGet()
         }
     }
 
@@ -250,7 +322,14 @@ internal object LogRecorder {
             written += DiagnosticsReport.utf8Length(line) + 1L
             if (written >= MAX_FILE_BYTES) rotate()
         } catch (e: IOException) {
-            // 写满或者文件出问题：丢这一行，下一行再试。
+            writeFailures.incrementAndGet()
+            // 文件可能已经坏掉：丢掉 writer，下一批重新打开，不让后面所有日志都写不进去。
+            try {
+                w.close()
+            } catch (_: IOException) {
+                // 关不掉也没关系。
+            }
+            if (writer === w) writer = null
         }
     }
 
@@ -275,26 +354,49 @@ internal object LogRecorder {
         }
     }
 
-    /** 调用时持有 [fileLock]。 */
+    /** 调用时持有 [fileLock]。滚动失败时保留当前日志继续追加，绝不截断丢失。 */
     private fun rotate() {
         val d = dir ?: return
         try {
             writer?.close()
         } catch (e: IOException) {
-            // 关不掉也接着换。
+            writeFailures.incrementAndGet()
         }
         writer = null
-        File(d, PREVIOUS).delete()
-        File(d, CURRENT).renameTo(File(d, PREVIOUS))
+        val previous = File(d, PREVIOUS)
+        val current = File(d, CURRENT)
+        val removed = try {
+            !previous.exists() || previous.delete()
+        } catch (e: SecurityException) {
+            false
+        }
+        val renamed = removed && try {
+            current.renameTo(previous)
+        } catch (e: SecurityException) {
+            false
+        }
+        if (!renamed) {
+            writeFailures.incrementAndGet()
+            // 旧文件删不掉或改名失败：继续追加当前文件，再攒满一个上限再试，不截断已有日志。
+            writer = try {
+                BufferedWriter(OutputStreamWriter(FileOutputStream(current, true), Charsets.UTF_8))
+            } catch (e: IOException) {
+                writeFailures.incrementAndGet()
+                null
+            }
+            written = 0L
+            return
+        }
         written = 0L
         writer = try {
-            BufferedWriter(OutputStreamWriter(FileOutputStream(File(d, CURRENT), false), Charsets.UTF_8))
+            BufferedWriter(OutputStreamWriter(FileOutputStream(current, false), Charsets.UTF_8))
         } catch (e: IOException) {
+            writeFailures.incrementAndGet()
             null
         }
     }
 
-    /** 系统崩溃缓冲里本应用的记录（普通应用只读得到自己的）存进 [CRASH]，有上限。 */
+    /** 系统崩溃缓冲里本应用的记录（普通应用只读得到自己的）存进 [CRASH]，按 UTF-8 字节数限制上限。 */
     private fun saveCrashBuffer() {
         val d = dir ?: return
         val out = StringBuilder()
@@ -302,15 +404,21 @@ internal object LogRecorder {
             val process = ProcessBuilder("logcat", "-d", "-b", "crash", "-v", "threadtime").redirectErrorStream(true).start()
             try {
                 BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
-                    while (out.length < MAX_CRASH_BYTES) {
+                    var bytes = 0
+                    while (bytes < MAX_CRASH_BYTES) {
                         val line = reader.readLine() ?: break
+                        val add = DiagnosticsReport.utf8Length(line) + 1
+                        if (bytes + add > MAX_CRASH_BYTES) break
                         out.append(line).append('\n')
+                        bytes += add
                     }
                 }
             } finally {
                 process.destroy()
             }
         } catch (e: IOException) {
+            return
+        } catch (e: RuntimeException) {
             return
         }
         val text = out.toString().trim()

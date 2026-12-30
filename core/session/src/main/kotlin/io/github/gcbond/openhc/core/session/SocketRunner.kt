@@ -568,7 +568,8 @@ class SocketRunner(
             }
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
-        } catch (e: IOException) {
+        } catch (e: Throwable) {
+            // 写线程的任何异常都要让会话知道（未关闭、非优雅关闭时上报），不能静默退出。
             if (!connection.closed.get() && !connection.graceful) {
                 post(Input.Failed(connection.id, "写失败：${describe(e)}"))
             }

@@ -454,7 +454,12 @@ internal class AudioOutput(
         val scheduler = synchronized(lock) {
             if (closed) return
             rebuilds ?: Executors.newSingleThreadScheduledExecutor { r ->
-                Thread(r, "OpenHC-AudioRebuild-$attemptId").apply { isDaemon = true }
+                Thread(r, "OpenHC-AudioRebuild-$attemptId").apply {
+                    isDaemon = true
+                    uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { t, e ->
+                        io.github.gcbond.openhc.platform.log.Log.e("OpenHC-Audio", "后台线程 ${t.name} 意外退出", e)
+                    }
+                }
             }.also { rebuilds = it }
         }
         Log.i(

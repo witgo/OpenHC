@@ -88,7 +88,10 @@ class ConnectionController(context: Context) {
 
     private val app: Context = context.applicationContext ?: context
     private val settings = AppSettings(app)
-    private val worker = HandlerThread("OpenHC-Connection").also { it.start() }
+    private val worker = HandlerThread("OpenHC-Connection").also { thread ->
+        thread.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, e -> Log.e(TAG, "调度线程意外退出", e) }
+        thread.start()
+    }
     private val handler = Handler(worker.looper)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val usbManager = app.getSystemService(Context.USB_SERVICE) as? UsbManager
@@ -897,6 +900,10 @@ class ConnectionController(context: Context) {
     }
 
     private fun post(block: () -> Unit) {
+        if (!worker.isAlive) {
+            Log.e(TAG, "调度线程已退出，任务无法执行")
+            return
+        }
         handler.post {
             try {
                 block()
@@ -911,6 +918,10 @@ class ConnectionController(context: Context) {
     }
 
     private fun postDelayed(delayMs: Long, runnable: Runnable) {
+        if (!worker.isAlive) {
+            Log.e(TAG, "调度线程已退出，定时任务无法排入")
+            return
+        }
         handler.postDelayed({
             try {
                 runnable.run()
