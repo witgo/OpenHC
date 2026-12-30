@@ -393,7 +393,132 @@ class FileShareTest {
         val session = session(fileShare = null)
         val event = session.management("{\"cmdId\":\"7\",\"port\":40100}").single()
         assertEquals(17, assertIs<DmsdpEvent.UnhandledDeviceData>(event).type)
-        assertFailsWith<IllegalStateException> { session.feed(DmsdpChannel.FILE_CONTROL, hex("00")) }
-        assertFailsWith<IllegalStateException> { session.acceptFileOffer(1, 0) }
+
+        // 没启用文件分享：文件连接直接要求关掉，用户操作返回空，不再抛异常，DMSDP 会话照常可用。
+        assertEquals(
+            DmsdpChannel.FILE_CONTROL,
+            assertIs<DmsdpAction.Close>(session.feed(DmsdpChannel.FILE_CONTROL, hex("00")).single()).channel,
+        )
+        assertEquals(
+            DmsdpChannel.FILE_DATA,
+            assertIs<DmsdpAction.Close>(session.feed(DmsdpChannel.FILE_DATA, hex("00")).single()).channel,
+        )
+        assertEquals(
+            DmsdpChannel.FILE_CONTROL,
+            assertIs<DmsdpAction.Close>(session.onConnected(DmsdpChannel.FILE_CONTROL, 0).single()).channel,
+        )
+        assertEquals(
+            DmsdpChannel.FILE_DATA,
+            assertIs<DmsdpAction.Close>(session.onConnected(DmsdpChannel.FILE_DATA, 0).single()).channel,
+        )
+        assertTrue(session.onClosed(DmsdpChannel.FILE_CONTROL, 0).isEmpty())
+        assertTrue(session.onClosed(DmsdpChannel.FILE_DATA, 0).isEmpty())
+        assertTrue(session.acceptFileOffer(1, 0).isEmpty())
+        assertTrue(session.rejectFileOffer(1).isEmpty())
+        assertTrue(session.cancelFileOffer(1).isEmpty())
+        assertTrue(session.confirmFileOfferSaved(1).isEmpty())
+        assertEquals(17, assertIs<DmsdpEvent.UnhandledDeviceData>(session.management("1").single()).type)
+        assertTrue(session.isEncrypted, "DMSDP 会话继续可用")
+    }
+
+    private fun controlJson(json: String): ByteArray {
+        val bytes = json.toByteArray()
+        return le32(bytes.size) + bytes
+    }
+
+    /** cmdType 超出 Int 范围（如 2^32+101）不能被截断成 101：按未实现命令拒绝，只结束文件分享。 */
+    @Test
+    fun cmdTypeOutsideIntRangeIsRejectedNotTruncated() {
+        val cases = listOf(
+            "{\"cmdType\":4294967397,\"cmdContent\":\"[]\"}" to "4294967397",
+            "{\"cmdType\":4294967296,\"cmdContent\":\"\"}" to "4294967296",
+            "{\"cmdType\":-2147483649,\"cmdContent\":\"\"}" to "-2147483649",
+        )
+        for ((json, code) in cases) {
+            val session = connected()
+            val out = session.feed(DmsdpChannel.FILE_CONTROL, controlJson(json))
+            assertTrue(out.none { it is DmsdpEvent.FileOffered }, "$code 不能截断成 101")
+            val failed = out.filterIsInstance<DmsdpEvent.FileShareFailed>().single()
+            assertNull(failed.offerId)
+            assertTrue(code in failed.reason && "没有实现" in failed.reason, failed.reason)
+            assertEquals(
+                setOf(DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA),
+                out.filterIsInstance<DmsdpAction.Close>().map { it.channel }.toSet(),
+            )
+            assertTrue(session.isEncrypted, "DMSDP 会话继续")
+        }
+        // 范围内的 101 照常识别：对照确认上面的拒绝不是把 101 本身也拒了。
+        assertIs<DmsdpEvent.FileOffered>(connected().feed(DmsdpChannel.FILE_CONTROL, offer("a.txt" to 1)).single())
+    }
+
+    /** 同一条文件连接重复 onConnected：产生 FileShareFailed 并关闭两条连接，不抛异常，会话可重新连接。 */
+    @Test
+    fun duplicateConnectionProducesFileShareFailedWithoutThrowing() {
+        for (channel in listOf(DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA)) {
+            val session = connected()
+            val out = session.onConnected(channel, 0)
+            val failed = out.filterIsInstance<DmsdpEvent.FileShareFailed>().single()
+            assertNull(failed.offerId)
+            assertTrue("重复建立" in failed.reason && "$channel" in failed.reason, failed.reason)
+            assertEquals(
+                setOf(DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA),
+                out.filterIsInstance<DmsdpAction.Close>().map { it.channel }.toSet(),
+            )
+            assertEquals(
+                DmsdpChannel.FILE_CONTROL,
+                assertIs<DmsdpAction.Connect>(session.management("{\"cmdId\":\"7\",\"port\":40100}").single()).channel,
+                "两条文件连接作废后可以重新连接",
+            )
+            assertTrue(session.isEncrypted, "DMSDP 会话继续")
+        }
+    }
+
+    /** feed 中未预期的 RuntimeException 只按文件分享失败收尾（不逃出），之后迟到数据丢弃。 */
+    @Test
+    fun unexpectedRuntimeErrorInFileFeedFailsOnlyFileShare() {
+        val transfer = IncomingFileTransfer(config(), DmsdpConfig.FileShare())
+        val setup = DmsdpSession.Outputs()
+        assertTrue(transfer.onManagement("{\"cmdId\":\"7\",\"port\":40100}".toByteArray(), { _ -> }, setup))
+        assertEquals(DmsdpChannel.FILE_CONTROL, assertIs<DmsdpAction.Connect>(setup.list.single()).channel)
+        transfer.onConnected(DmsdpChannel.FILE_CONTROL, setup)
+        assertEquals(1, setup.list.size, "连接建立本身不产生输出")
+
+        val out = DmsdpSession.Outputs()
+        // 非法范围让收包缓冲抛 IllegalArgumentException（RuntimeException），feed 必须接住。
+        transfer.feed(DmsdpChannel.FILE_CONTROL, ByteArray(1), 5, 1, 0L, out)
+        val failed = out.list.filterIsInstance<DmsdpEvent.FileShareFailed>().single()
+        assertEquals("文件分享处理出错（IllegalArgumentException）", failed.reason)
+        assertEquals(listOf(DmsdpChannel.FILE_CONTROL), out.list.filterIsInstance<DmsdpAction.Close>().map { it.channel })
+        assertTrue(out.list.none { it is DmsdpEvent.FileOffered })
+
+        val late = DmsdpSession.Outputs()
+        transfer.feed(DmsdpChannel.FILE_CONTROL, ByteArray(1), 0, 1, 0L, late)
+        assertTrue(late.list.isEmpty(), "作废之后迟到的数据不再处理")
+    }
+
+    /** fail：整体失败并关闭两条文件连接，只报一次 FileShareFailed，之后迟到的建立请求仍要求关掉。 */
+    @Test
+    fun failClosesBothFileConnectionsAndReportsOnce() {
+        val transfer = IncomingFileTransfer(config(), DmsdpConfig.FileShare())
+        val setup = DmsdpSession.Outputs()
+        assertTrue(transfer.onManagement("{\"cmdId\":\"7\",\"port\":40100}".toByteArray(), { _ -> }, setup))
+        assertTrue(transfer.onManagement("{\"cmdId\":8,\"port\":40101}".toByteArray(), { _ -> }, setup))
+        transfer.onConnected(DmsdpChannel.FILE_CONTROL, setup)
+        transfer.onConnected(DmsdpChannel.FILE_DATA, setup)
+
+        val out = DmsdpSession.Outputs()
+        transfer.fail("文件分享处理出错（测试）", out)
+        val failed = out.list.filterIsInstance<DmsdpEvent.FileShareFailed>().single()
+        assertEquals("文件分享处理出错（测试）", failed.reason)
+        assertEquals(
+            setOf(DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA),
+            out.list.filterIsInstance<DmsdpAction.Close>().map { it.channel }.toSet(),
+        )
+        val again = DmsdpSession.Outputs()
+        transfer.onConnected(DmsdpChannel.FILE_CONTROL, again)
+        assertEquals(listOf(DmsdpChannel.FILE_CONTROL), again.list.filterIsInstance<DmsdpAction.Close>().map { it.channel })
+        val closed = DmsdpSession.Outputs()
+        transfer.onClosed(DmsdpChannel.FILE_CONTROL, closed)
+        assertTrue(closed.list.isEmpty(), "已作废后 onClosed 不再报错")
     }
 }

@@ -85,15 +85,28 @@ internal class MicSession(
 
     fun listenerReady(port: Int, out: DmsdpSession.Outputs) = using(out) {
         val stream = current
-        if (stream == null || stream.state != State.SETTING_UP) {
-            note(stream?.parameters, "麦克风端口开好时已经没有等它的 SETUP，关掉")
+        if (stream == null) {
+            note(null, "麦克风端口开好时已经没有会话，关掉")
             out.add(DmsdpAction.CloseMicTransport)
             return@using
         }
-        stream.serverPort = port
-        stream.state = State.LISTENING
-        sendText(setupReply(stream, port), out)
-        emit(MicEvent.SetupAnswered(stream.parameters, port))
+        when (stream.state) {
+            State.SETTING_UP -> {
+                stream.serverPort = port
+                stream.state = State.LISTENING
+                sendText(setupReply(stream, port), out)
+                emit(MicEvent.SetupAnswered(stream.parameters, port))
+            }
+            State.LISTENING, State.STREAMING -> {
+                // 重复/迟到的端口就绪回调：现有连接可能正在用，不能关掉，也不能留下两套状态。
+                note(stream.parameters, "麦克风端口重复就绪（state=${stream.state}），忽略")
+            }
+            State.NEGOTIATING -> {
+                // 还没收到 SETUP 就来了端口就绪：不是这个会话要的端口，结束并清空当前会话。
+                note(stream.parameters, "麦克风端口在收到 SETUP 前就绪，结束当前会话")
+                end(stream, MicEndReason.LISTEN_FAILED)
+            }
+        }
     }
 
     fun listenerFailed(reason: String, out: DmsdpSession.Outputs) = using(out) {

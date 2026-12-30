@@ -8,9 +8,14 @@ import io.github.gcbond.openhc.core.hisight.control.RtspParser
 import io.github.gcbond.openhc.core.hisight.crypto.AesCtr
 import java.security.SecureRandom
 import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** 会话状态机：PLAY 的时机、输入通道、各种结束方式。手机一侧用合成报文模拟。 */
@@ -404,5 +409,88 @@ class HiSightReceiverTest {
         assertEquals(listOf("PLAY * RTSP/1.0#4"), phone.read(s.onRemoteControlConnected()))
         assertFailsWith<IllegalArgumentException> { s.sendInput(HiSightInput.Key(HiSightInput.Key.Action.DOWN, 87, 0)) }
         s.shutdown()
+    }
+
+    /** 合成一帧完整的视频包（PES + 加密的访问单元），序号由参数给。 */
+    private fun videoPacket(sequence: Int): ByteArray {
+        val es = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+        val sealed = AesCtr(key).seal(es, SecureRandom())
+        val pes = byteArrayOf(0, 0, 1, 0xE0.toByte(), 0, 0, 0x84.toByte(), 0x80.toByte(), 5, 0x21, 0, 1, 0, 1) + sealed
+        val rtp = byteArrayOf(0x80.toByte(), 0xE0.toByte(), 0, sequence.toByte(), 0, 0, 0, 0, 0, 0, 0, 1) + pes
+        return byteArrayOf(0, 0, 0, rtp.size.toByte()) + rtp
+    }
+
+    /** shutdown 之后：feedVideo 不再交付 AccessUnit，sendInput/releaseInputs 返回空，回控入站不再抛异常。 */
+    @Test
+    fun endedSessionDeliversNoMoreVideoAndIgnoresInputs() {
+        val phone = Phone()
+        val frames = ArrayList<ByteArray>()
+        val config = HiSightConfig(640, 480, 640, 480, 30, 160, touchInput = true)
+        val s = session(config, AccessUnitSink { frames += it.copyBytes() })
+        negotiate(s, phone, "RTP/AVP/TCP;unicast;server_port=5000;remotectl_port=5001",
+            uibc = "input_category_list=GENERIC;generic_cap_list=left_point_down, left_point_up, left_move;")
+        s.onVideoConnected()
+        s.onRemoteControlConnected()
+        val packet = videoPacket(1)
+        s.feedVideo(packet, 0, packet.size)
+        assertEquals(1, frames.size)
+        val touch = HiSightInput.Touch(HiSightInput.Touch.Action.DOWN, listOf(HiSightInput.Point(0, 10, 10)), 640, 480)
+        assertEquals(HiSightChannel.REMOTE_CONTROL, (s.sendInput(touch).single() as HiSightOutput.Send).channel)
+
+        val end = s.shutdown()
+        assertEquals(HiSightEndReason.LOCAL_SHUTDOWN, (end.last() as HiSightOutput.Ended).reason)
+        s.feedVideo(videoPacket(2), 0, packet.size)
+        assertEquals(1, frames.size, "Ended 之后 feedVideo 不能再交付 AccessUnit")
+        assertFalse(s.hasPartialVideoFrame)
+        assertTrue(s.sendInput(touch).isEmpty(), "结束后输入返回空")
+        assertTrue(s.releaseInputs().isEmpty(), "结束后释放输入返回空")
+        s.feedRemoteControl(ByteArray(3), 0, 3)
+    }
+
+    /** terminate 先等正在处理的视频回调退出，再产生 CloseAll/Ended；不会在回调进行中先发 Ended。 */
+    @Test
+    fun terminateWaitsForInFlightVideoCallbackBeforeEnded() {
+        val phone = Phone()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val frames = ArrayList<ByteArray>()
+        val s = session(sink = AccessUnitSink {
+            frames += it.copyBytes()
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+        })
+        negotiate(s, phone, "RTP/AVP/TCP;unicast;server_port=5000")
+        val packet = videoPacket(1)
+        val videoThread = Thread { s.feedVideo(packet, 0, packet.size) }
+        videoThread.start()
+        assertTrue(entered.await(5, TimeUnit.SECONDS), "视频回调应已开始")
+
+        val ended = AtomicReference<List<HiSightOutput>>()
+        val shutdownFinished = AtomicBoolean(false)
+        val shutdownThread = Thread {
+            ended.set(s.shutdown())
+            shutdownFinished.set(true)
+        }
+        shutdownThread.start()
+        // 不用 sleep：等 shutdown 线程阻塞在 videoLock 上。
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!shutdownFinished.get() && shutdownThread.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        assertFalse(shutdownFinished.get(), "视频回调未结束前 shutdown 不能返回（Ended 不能先发）")
+        assertEquals(Thread.State.BLOCKED, shutdownThread.state, "shutdown 应等视频处理退出 videoLock")
+        assertTrue(ended.get() == null)
+
+        release.countDown()
+        videoThread.join(5_000)
+        shutdownThread.join(5_000)
+        assertFalse(videoThread.isAlive || shutdownThread.isAlive)
+        val out = ended.get()!!
+        assertTrue(HiSightOutput.CloseAll in out)
+        assertEquals(HiSightEndReason.LOCAL_SHUTDOWN, (out.last() as HiSightOutput.Ended).reason)
+        assertEquals(1, frames.size)
+        // Ended 之后即使再喂视频也不会交付。
+        s.feedVideo(videoPacket(2), 0, packet.size)
+        assertEquals(1, frames.size)
     }
 }

@@ -173,8 +173,11 @@ class HiSightReceiver(
      */
     fun feedVideo(data: ByteArray, offset: Int, length: Int) {
         checkRange(data, offset, length)
-        if (ended) return
-        synchronized(videoLock) { video.feed(data, offset, length) }
+        synchronized(videoLock) {
+            // 结束标志和视频处理在同一把锁里检查：Ended 发出后不会再交付 AccessUnit。
+            if (ended) return
+            video.feed(data, offset, length)
+        }
     }
 
     /** 上次 [feedVideo] 之后是否还留有未交付帧的部分数据。 */
@@ -195,8 +198,11 @@ class HiSightReceiver(
     /** 回控连接收到的字节。协议没有定义这个方向的数据，收到即抛异常。 */
     fun feedRemoteControl(data: ByteArray, offset: Int, length: Int) {
         checkRange(data, offset, length)
-        if (length == 0 || ended) return
-        throw MalformedMessageException("回控连接收到未定义的入站数据（$length 字节）")
+        if (length == 0) return
+        synchronized(inputLock) {
+            if (ended) return
+            throw MalformedMessageException("回控连接收到未定义的入站数据（$length 字节）")
+        }
     }
 
     /** 回控连接被关闭（对端关闭或本机发送失败）：结束会话并发 TEARDOWN。 */
@@ -434,6 +440,8 @@ class HiSightReceiver(
     ) {
         if (ended) return
         ended = true
+        // 等正在处理视频帧的线程退出这把锁，再继续收尾：Ended 之后 feedVideo 会先看到 ended 而直接返回。
+        synchronized(videoLock) { }
         synchronized(inputLock) {
             val enc = encoder
             if (enc != null && releaseInputs && remoteOpen) {

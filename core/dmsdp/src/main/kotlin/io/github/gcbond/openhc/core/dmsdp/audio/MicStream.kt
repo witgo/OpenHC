@@ -121,6 +121,8 @@ enum class MicEndReason(val label: String) {
     PEER_TEARDOWN("手机拆除"),
     REPLACED("手机开了新的麦克风会话"),
     PEER_CLOSED("手机关掉了麦克风连接"),
+    CONTROL_LOST("控制连接失联"),
+    CALL_ENDED("手机挂断"),
     LISTEN_FAILED("车机开不了端口"),
     SESSION_CLOSED("整个连接结束"),
 }

@@ -85,8 +85,14 @@ internal class VirtualModemSession(
         /** 上行参数（手机要的采样率/声道；编码固定按 PCM 送，见 [sendMicOptions] 的 `Codec`）。 */
         var uplinkParameters: MicParameters? = null
 
-        /** 上行已送出的包数（只用于日志）。 */
+        /** 上行已送出的包数（只用于日志与汇总）。 */
         var uplinkPackets = 0L
+
+        /** 上行已送出的线上字节数（含帧头、IV，算入汇总）。 */
+        var uplinkBytes = 0L
+
+        /** 上行因连接/端口未就绪或格式不符丢掉的声音块数。 */
+        var uplinkDropped = 0L
 
         /** 「没有收端端口」已经记过一次。 */
         var uplinkPortNoted = false
@@ -172,21 +178,30 @@ internal class VirtualModemSession(
         if (stream == null) return
         when (phase) {
             PhoneCallPhase.ACTIVE -> stream.callConfirmed = true
-            PhoneCallPhase.IDLE -> if (stream.callConfirmed) endMic(out, "手机已挂断")
+            PhoneCallPhase.IDLE -> if (stream.callConfirmed) endMic(out, "手机已挂断", MicEndReason.CALL_ENDED)
             PhoneCallPhase.RINGING -> Unit
         }
     }
 
     fun controlLost(out: DmsdpSession.Outputs) {
         uplinkDisabled = true
-        endMic(out, "控制连接失联")
+        endMic(out, "控制连接失联", MicEndReason.CONTROL_LOST)
     }
 
-    private fun endMic(out: DmsdpSession.Outputs, reason: String) {
+    private fun endMic(out: DmsdpSession.Outputs, reason: String, endReason: MicEndReason) {
         val stream = mic ?: return
         mic = null
-        stopMicCapture(stream)
+        removePendingSetup(stream)
+        stopMicCapture(stream, endReason)
         out.add(DmsdpAction.CloseVirtualModemMic)
+        out.event(DmsdpEvent.VirtualModemSessionTornDown(stream.sessionId, reason))
+    }
+
+    private fun endSpeaker(stream: Stream, reason: String, out: DmsdpSession.Outputs) {
+        if (speaker === stream) speaker = null
+        stream.downlink?.finish()
+        removePendingSetup(stream)
+        out.add(DmsdpAction.CloseVirtualModemSpeakers)
         out.event(DmsdpEvent.VirtualModemSessionTornDown(stream.sessionId, reason))
     }
 
@@ -221,14 +236,26 @@ internal class VirtualModemSession(
         this.out = out
         try {
             val stream = speaker
-            if (stream == null || stream.state != State.SETTING_UP) {
+            if (stream == null) {
                 note("虚拟 Modem 扬声器端口开好时已经没有等它的 SETUP，关掉")
                 out.add(DmsdpAction.CloseVirtualModemSpeakers)
                 return
             }
-            stream.serverPort = port
-            stream.state = State.LISTENING
-            sendSetup(stream)
+            when (stream.state) {
+                State.SETTING_UP -> {
+                    stream.serverPort = port
+                    stream.state = State.LISTENING
+                    sendSetup(stream)
+                }
+                State.LISTENING, State.STREAMING -> {
+                    // 重复/迟到的端口就绪回调：数据端口可能正在用，保持现状，不重复发 SETUP，也不关连接。
+                    note("虚拟 Modem 扬声器端口重复就绪（state=${stream.state}），忽略")
+                }
+                State.NEGOTIATING -> {
+                    note("虚拟 Modem 扬声器端口就绪时会话状态不对（${stream.state}），结束这段会话")
+                    endSpeaker(stream, "端口就绪时状态不对", out)
+                }
+            }
         } finally {
             this.out = null
         }
@@ -256,13 +283,26 @@ internal class VirtualModemSession(
         this.out = out
         try {
             val stream = mic
-            if (stream == null || stream.state != State.SETTING_UP) {
+            if (stream == null) {
                 note("虚拟 Modem 麦克风端口开好时已经没有等它的会话，关掉")
                 out.add(DmsdpAction.CloseVirtualModemMic)
                 return
             }
-            stream.serverPort = port
-            sendMicOptions(stream)
+            when (stream.state) {
+                State.SETTING_UP -> {
+                    stream.serverPort = port
+                    // 端口已就绪，等手机发 SETUP 指定它的收端端口（与媒体麦克风的 LISTENING 状态一致）。
+                    stream.state = State.LISTENING
+                    sendMicOptions(stream)
+                }
+                State.LISTENING, State.STREAMING -> {
+                    note("虚拟 Modem 麦克风端口重复就绪（state=${stream.state}），忽略")
+                }
+                State.NEGOTIATING -> {
+                    note("虚拟 Modem 麦克风端口就绪时会话状态不对（${stream.state}），结束这段会话")
+                    endMic(out, "端口就绪时状态不对", MicEndReason.LISTEN_FAILED)
+                }
+            }
         } finally {
             this.out = null
         }
@@ -384,7 +424,7 @@ internal class VirtualModemSession(
         stream.state = State.STREAMING
         stream.uplink = MicPacketizer(cipher, random)
         stream.uplinkSamples = 0
-        stream.uplinkBase = System.nanoTime() / 100_000
+        stream.uplinkBase = rtpTimestamp90k()
         out.event(DmsdpEvent.VirtualModemSessionEstablished(stream.sessionId, stream.serviceType))
         val parameters = micParameters(stream)
         stream.uplinkParameters = parameters
@@ -444,6 +484,7 @@ internal class VirtualModemSession(
         try {
             val stream = mic ?: return
             if (stream.state != State.STREAMING) {
+                stream.uplinkDropped++
                 if (!stream.uplinkStateNoted) {
                     stream.uplinkStateNoted = true
                     note("通话上行还没开始推流（state=${stream.state}），声音暂时丢掉")
@@ -453,6 +494,7 @@ internal class VirtualModemSession(
             val packetizer = stream.uplink ?: return
             val port = stream.clientPort
             if (port == 0) {
+                stream.uplinkDropped++
                 if (!stream.uplinkPortNoted) {
                     stream.uplinkPortNoted = true
                     note("通话上行没有手机的收端端口，声音丢掉（之后同类不再记）")
@@ -465,15 +507,23 @@ internal class VirtualModemSession(
             when (parameters.codec) {
                 MicCodec.AAC -> {
                     // 一个 AAC 帧（带 ADTS 头）一个包，时间戳按 1024 采样推进。
-                    if (length !in 1..MicPacketizer.MAX_AAC_FRAME) return
-                    out.add(DmsdpAction.SendVirtualModemMic(phoneIp, port, packetizer.aac(data, offset, length, timestamp)))
+                    if (length !in 1..MicPacketizer.MAX_AAC_FRAME) {
+                        stream.uplinkDropped++
+                        return
+                    }
+                    val frame = packetizer.aac(data, offset, length, timestamp)
+                    out.add(DmsdpAction.SendVirtualModemMic(phoneIp, port, frame))
+                    stream.uplinkBytes += frame.size
                     stream.uplinkSamples += AAC_FRAME_SAMPLES
                     sent = 1
                 }
                 MicCodec.PCM -> {
                     val frameBytes = parameters.frameBytes
                     val usable = length - length % frameBytes
-                    if (usable <= 0) return
+                    if (usable <= 0) {
+                        stream.uplinkDropped++
+                        return
+                    }
                     val chunk = MicPacketizer.MAX_PCM_BUFFER - MicPacketizer.MAX_PCM_BUFFER % frameBytes
                     var at = 0
                     while (at < usable) {
@@ -481,6 +531,7 @@ internal class VirtualModemSession(
                         val ts = stream.uplinkBase + stream.uplinkSamples * 90_000L / parameters.sampleRate
                         for (frame in packetizer.pcm(data, offset + at, n, ts)) {
                             out.add(DmsdpAction.SendVirtualModemMic(phoneIp, port, frame))
+                            stream.uplinkBytes += frame.size
                             sent++
                         }
                         stream.uplinkSamples += (n / frameBytes).toLong()
@@ -515,7 +566,7 @@ internal class VirtualModemSession(
         try {
             mic?.let {
                 note("虚拟 Modem 麦克风数据连接断了")
-                stopMicCapture(it)
+                stopMicCapture(it, MicEndReason.PEER_CLOSED)
             }
             mic = null
         } finally {
@@ -524,34 +575,34 @@ internal class VirtualModemSession(
     }
 
     /** 通知麦克风停止采集（虚拟 Modem 的上行会话结束）。 */
-    private fun stopMicCapture(stream: Stream) {
+    private fun stopMicCapture(stream: Stream, reason: MicEndReason) {
         val parameters = stream.uplinkParameters ?: return
         stream.uplinkParameters = null
         stream.uplink = null
         try {
-            micListener.onMicEvent(MicEvent.Stopped(parameters, MicEndReason.PEER_CLOSED, summaryOf(stream)))
+            micListener.onMicEvent(MicEvent.Stopped(parameters, reason, summaryOf(stream, parameters)))
         } catch (e: RuntimeException) {
             note("通知麦克风停止采集出错：${e.javaClass.simpleName}")
         }
     }
 
-    private fun summaryOf(stream: Stream): MicSummary = MicSummary(
+    private fun summaryOf(stream: Stream, parameters: MicParameters): MicSummary = MicSummary(
         dataSessionId = stream.sessionId,
         serverPort = stream.serverPort,
         connected = stream.state == State.STREAMING,
         packets = stream.uplinkPackets,
-        bytes = 0,
-        audioMillis = 0,
-        dropped = 0,
+        bytes = stream.uplinkBytes,
+        audioMillis = if (parameters.sampleRate > 0) stream.uplinkSamples * 1000L / parameters.sampleRate else 0L,
+        dropped = stream.uplinkDropped,
     )
 
     /** 整个设备会话结束。 */
     fun close(out: DmsdpSession.Outputs) {
         this.out = out
         try {
-            speaker?.downlink?.finish()
+            speaker?.let { it.downlink?.finish() }
             speaker = null
-            mic?.let { stopMicCapture(it) }
+            mic?.let { stopMicCapture(it, MicEndReason.SESSION_CLOSED) }
             mic = null
             setups.clear()
         } finally {
@@ -616,7 +667,7 @@ internal class VirtualModemSession(
         if (isSpeaker) {
             speaker?.let {
                 it.downlink?.finish()
-                it.setupCSeq?.let(setups::remove)
+                removePendingSetup(it)
             }
             speaker = stream
             // 用新请求标记通话开始，不能用首个 UDP 包判断，挂断后还可能收到迟到的包。
@@ -629,7 +680,7 @@ internal class VirtualModemSession(
             // 扬声器：车机开监听，手机连进来推流（与媒体扬声器同一条路）。
             target.add(DmsdpAction.OpenVirtualModemSpeakers)
         } else {
-            mic?.let { stopMicCapture(it) }
+            mic?.let { stopMicCapture(it, MicEndReason.REPLACED) }
             stream.callConfirmed = activeBeforeMic
             activeBeforeMic = false
             mic = stream
@@ -688,7 +739,7 @@ internal class VirtualModemSession(
         if (updated.sameFormat(active)) return
         stream.uplinkParameters = updated
         stream.uplinkSamples = 0
-        stream.uplinkBase = System.nanoTime() / 100_000
+        stream.uplinkBase = rtpTimestamp90k()
         try {
             micListener.onMicEvent(MicEvent.ParametersChanged(updated))
         } catch (e: RuntimeException) {
@@ -708,15 +759,9 @@ internal class VirtualModemSession(
         reply(serviceId, serviceType, sessionId, cseq)
         val target = out ?: return
         if (serviceId == DmsdpConfig.VIRMODEM_SPEAKER_SERVICE_ID) {
-            if (speaker?.sessionId == sessionId) {
-                speaker?.downlink?.finish()
-                speaker?.setupCSeq?.let(setups::remove)
-                speaker = null
-                target.add(DmsdpAction.CloseVirtualModemSpeakers)
-                target.event(DmsdpEvent.VirtualModemSessionTornDown(sessionId, "手机拆除"))
-            }
+            speaker?.takeIf { it.sessionId == sessionId }?.let { endSpeaker(it, "手机拆除", target) }
         } else if (mic?.sessionId == sessionId) {
-            endMic(target, "手机拆除")
+            endMic(target, "手机拆除", MicEndReason.PEER_TEARDOWN)
         }
     }
 
@@ -737,11 +782,20 @@ internal class VirtualModemSession(
 
     private fun sendSetup(stream: Stream) {
         val target = out ?: return
+        removePendingSetup(stream)
         val cseq = nextCSeq()
         setups[cseq.toString()] = stream
         stream.setupCSeq = cseq.toString()
         sendText(setupMessage(stream.serviceId, stream.serviceType, stream.sessionId, cseq, stream.serverPort), target)
     }
+
+    private fun removePendingSetup(stream: Stream) {
+        val pending = setups.entries.iterator()
+        while (pending.hasNext()) if (pending.next().value === stream) pending.remove()
+    }
+
+    /** 单调时钟纳秒换算成 90kHz RTP 时间戳，与按采样率推进的 90000/s 增量同一频率。 */
+    private fun rtpTimestamp90k(): Long = (System.nanoTime() / 1_000L) * 9L / 100L
 
     private fun reply(serviceId: String, serviceType: String, sessionId: String, cseq: String) {
         val target = out ?: return

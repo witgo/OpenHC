@@ -134,8 +134,13 @@ class DmsdpSession(
                 }
                 fatalOnError { feedControl(data, offset, length, nowMillis, out) }
             }
-            DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA ->
-                requireFiles().feed(channel, data, offset, length, nowMillis, out)
+            DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> {
+                if (files == null) {
+                    out.add(DmsdpAction.Close(channel))
+                } else {
+                    filesQuietly(out) { it.feed(channel, data, offset, length, nowMillis, out) }
+                }
+            }
             DmsdpChannel.AUDIO -> audioQuietly(out) { speaker?.feed(data, offset, length, out) }
             DmsdpChannel.MIC -> audioQuietly(out) { mic?.feed(length, out) }
             // 通话下行：与媒体音频同一套拆包（AB + 长度 + IV16 + AES-CTR → RTP → AAC），解出的包走通话音轨。
@@ -176,7 +181,13 @@ class DmsdpSession(
                 controlState = ControlState.PLAINTEXT
                 sendRequest(OPTIONS, optionsHeaders(), out)
             }
-            DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> requireFiles().onConnected(channel, out)
+            DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> {
+                if (files == null) {
+                    out.add(DmsdpAction.Close(channel))
+                } else {
+                    filesQuietly(out) { it.onConnected(channel, out) }
+                }
+            }
             DmsdpChannel.AUDIO -> audioQuietly(out) { speaker?.onConnected(nowMillis, out) }
             DmsdpChannel.MIC -> audioQuietly(out) { mic?.onConnected(nowMillis, out) }
             DmsdpChannel.VIRMODEM_SPEAKER -> audioQuietly(out) { virtualModem?.speakerConnected(out) }
@@ -207,7 +218,7 @@ class DmsdpSession(
                 udpKeepAlive = null
                 if (partial) fatalOnError { throw MalformedMessageException("控制连接关闭时留下不完整的帧") }
             }
-            DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> files?.onClosed(channel, out)
+            DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> filesQuietly(out) { it.onClosed(channel, out) }
             DmsdpChannel.AUDIO -> audioQuietly(out) { speaker?.onClosed(out) }
             DmsdpChannel.MIC -> audioQuietly(out) { mic?.onClosed(out) }
             DmsdpChannel.VIRMODEM_SPEAKER -> audioQuietly(out) { virtualModem?.speakerClosed(out) }
@@ -261,7 +272,7 @@ class DmsdpSession(
         if (failed || closed) return emptyList()
         lastNowMillis = nowMillis
         val out = Outputs()
-        files?.tick(nowMillis, out)
+        filesQuietly(out) { it.tick(nowMillis, out) }
         if (controlState != ControlState.ENCRYPTED) return out.list
         tcpKeepAlive?.let { keepAlive ->
             when (keepAlive.tick(nowMillis)) {
@@ -429,23 +440,26 @@ class DmsdpSession(
     // ---------------- 文件分享（需要配置 [DmsdpConfig.fileShare]）----------------
 
     /** 接受 [DmsdpEvent.FileOffered]：回手机 102，之后文件内容以事件交出。过期或已处理的请求忽略。 */
-    fun acceptFileOffer(offerId: Long, nowMillis: Long): List<DmsdpOutput> = fileAction { requireFiles().accept(offerId, nowMillis, it) }
+    fun acceptFileOffer(offerId: Long, nowMillis: Long): List<DmsdpOutput> =
+        fileAction { target, out -> target.accept(offerId, nowMillis, out) }
 
     /** 拒绝文件请求：回 104；[insufficientSpace] 为 true 时回 103（空间不足）。 */
     fun rejectFileOffer(offerId: Long, insufficientSpace: Boolean = false): List<DmsdpOutput> =
-        fileAction { requireFiles().reject(offerId, insufficientSpace, it) }
+        fileAction { target, out -> target.reject(offerId, insufficientSpace, out) }
 
     /** 取消文件请求：还没接受时回 104，接收中回 108。已收到的部分由调用方丢弃。 */
-    fun cancelFileOffer(offerId: Long): List<DmsdpOutput> = fileAction { requireFiles().cancel(offerId, it) }
+    fun cancelFileOffer(offerId: Long): List<DmsdpOutput> =
+        fileAction { target, out -> target.cancel(offerId, out) }
 
     /** [DmsdpEvent.FileOfferReceived] 之后、文件都保存好了再调用：回手机 111，并关闭文件数据连接。 */
-    fun confirmFileOfferSaved(offerId: Long): List<DmsdpOutput> = fileAction { requireFiles().confirmSaved(offerId, it) }
+    fun confirmFileOfferSaved(offerId: Long): List<DmsdpOutput> =
+        fileAction { target, out -> target.confirmSaved(offerId, out) }
 
     /** 结束会话：有进行中的文件请求就尽量通知手机取消；之后不再产生输出。连接由调用方关闭。 */
     fun close(): List<DmsdpOutput> {
         if (closed) return emptyList()
         val out = Outputs()
-        if (!failed) files?.close(out)
+        if (!failed) filesQuietly(out) { it.close(out) }
         speaker?.let { audio -> audioQuietly(out) { audio.close(lastNowMillis, out) } }
         mic?.let { m -> audioQuietly(out) { m.close(out) } }
         virtualModem?.let { modem -> audioQuietly(out) { modem.close(out) } }
@@ -692,11 +706,19 @@ class DmsdpSession(
                 }
             }
             record.module == MODULE_MANAGEMENT && record.type == TYPE_MANAGEMENT && (files != null || phoneData != null) -> {
-                var handled = files?.onManagement(
-                    record.data,
-                    sendManagement = { sendRecord(MODULE_MANAGEMENT, TYPE_MANAGEMENT, it, out) },
-                    out = out,
-                ) ?: false
+                var handled = false
+                files?.let { target ->
+                    handled = try {
+                        target.onManagement(
+                            record.data,
+                            sendManagement = { sendRecord(MODULE_MANAGEMENT, TYPE_MANAGEMENT, it, out) },
+                            out = out,
+                        )
+                    } catch (e: RuntimeException) {
+                        target.fail("文件分享管理消息处理出错（${e.javaClass.simpleName}）", out)
+                        true
+                    }
+                }
                 if (phoneData != null) {
                     // 文件分享也在的话网络信息由它回，数据通道只补自己的声明和订阅。
                     handled = phoneData.onManagement(
@@ -755,7 +777,15 @@ class DmsdpSession(
 
     // ---------------- 工具 ----------------
 
-    private fun requireFiles(): IncomingFileTransfer = files ?: throw IllegalStateException("没有启用文件分享")
+    /** 文件分享内部出意外只按文件分享失败收尾，不能把整个 DMSDP 会话作废。 */
+    private inline fun filesQuietly(out: Outputs, block: (IncomingFileTransfer) -> Unit) {
+        val target = files ?: return
+        try {
+            block(target)
+        } catch (e: RuntimeException) {
+            target.fail("文件分享处理出错（${e.javaClass.simpleName}）", out)
+        }
+    }
 
     // 投屏可能还在继续，但控制已失联，不能再靠对端拆除通话麦克风。
     private fun stopCallUplink(out: Outputs) {
@@ -802,10 +832,15 @@ class DmsdpSession(
         }
     }
 
-    private inline fun fileAction(block: (Outputs) -> Unit): List<DmsdpOutput> {
+    private inline fun fileAction(block: (IncomingFileTransfer, Outputs) -> Unit): List<DmsdpOutput> {
         checkUsable()
+        val target = files ?: return emptyList()
         val out = Outputs()
-        block(out)
+        try {
+            block(target, out)
+        } catch (e: RuntimeException) {
+            target.fail("文件分享操作出错（${e.javaClass.simpleName}）", out)
+        }
         return out.list
     }
 

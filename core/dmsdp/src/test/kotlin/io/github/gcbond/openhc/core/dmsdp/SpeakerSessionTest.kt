@@ -962,4 +962,85 @@ class SpeakerSessionTest {
         assertTrue("client_port=40200--1" in setup && "40100" !in setup, setup)
         assertEquals(listOf(40100, 40200), audio.events.filterIsInstance<AudioEvent.SetupSent>().map { it.port })
     }
+
+    /** 读 SpeakerSession 里待应答 SETUP 的映射条数（私有字段，仅用于确认同一会话不留下多个映射）。 */
+    private fun DmsdpSession.pendingSetupCount(): Int {
+        val speakerField = DmsdpSession::class.java.getDeclaredField("speaker").apply { isAccessible = true }
+        val speaker = speakerField.get(this) ?: return 0
+        val setupsField = speaker.javaClass.getDeclaredField("setups").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val setups = setupsField.get(speaker) as Map<String, *>
+        return setups.size
+    }
+
+    /**
+     * 同一数据会话连续重复触发 OPTIONS：每次重发 SETUP 都换新 CSeq，setups 里同一会话只保留最新一个映射；
+     * 旧的 CSeq 应答全部被忽略（不产生 SetupAnswered / AudioSessionEstablished），只有最新 CSeq 能建立会话。
+     */
+    @Test
+    fun repeatedOptionsKeepsOnlyTheNewestPendingSetupCSeq() {
+        val audio = AudioRecorder()
+        val session = toSetupSent(audio)
+        assertEquals(1, session.pendingSetupCount(), "首次 SETUP 只有一个待应答 CSeq")
+
+        val second = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", cseq = "8"), 2_000)
+        assertEquals(2, second.size, "$second")
+        val secondSetup = text(second[1])
+        assertTrue(secondSetup.startsWith("SETUP * DMSDP/1.0") && "CSeq: 3\r\n" in secondSetup && "DataSessionID: 77" in secondSetup, secondSetup)
+        assertEquals(1, session.pendingSetupCount(), "重发 SETUP 前清掉同一会话旧的 CSeq")
+
+        val third = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", cseq = "9"), 3_000)
+        assertEquals(2, third.size, "$third")
+        assertTrue("CSeq: 4\r\n" in text(third[1]), text(third[1]))
+        assertEquals(1, session.pendingSetupCount(), "多次重发后仍只有一个映射")
+        assertEquals(listOf(2, 3, 4), audio.events.filterIsInstance<AudioEvent.SetupSent>().map { it.cseq })
+
+        for (stale in listOf("2", "3")) {
+            val late = session.feed(DmsdpChannel.CONTROL, phone.encryptedText("DMSDP/1.0 200 OK\r\nCSeq: $stale\r\n\r\n"), 3_100)
+            assertIs<DmsdpEvent.UnhandledControlMessage>(late.single(), "旧 CSeq $stale 已作废")
+        }
+        assertTrue(audio.events.none { it is AudioEvent.SetupAnswered }, audio.events.toString())
+        assertTrue(audio.events.none { it is AudioEvent.Ended }, audio.events.toString())
+        assertEquals(1, session.pendingSetupCount(), "旧应答不影响最新映射")
+
+        val fresh = session.feed(
+            DmsdpChannel.CONTROL,
+            phone.encryptedText("DMSDP/1.0 200 OK\r\nCSeq: 4\r\nServiceID: speaker1\r\nTransport: RTP/AVP/TCP;unicast;server_port=50000\r\n\r\n"),
+            3_200,
+        )
+        assertEquals("77", assertIs<DmsdpEvent.AudioSessionEstablished>(fresh.single()).dataSessionId)
+        assertEquals(1, audio.events.count { it is AudioEvent.SetupAnswered })
+        assertEquals(0, session.pendingSetupCount(), "应答后映射被消费")
+    }
+
+    /** 旧会话的 SETUP 还没应答时手机触发新的 DataSessionID：旧 CSeq 作废，新会话自己的 SETUP 与应答流程正常。 */
+    @Test
+    fun newSessionDropsOldPendingSetupBeforeSendingItsOwn() {
+        val audio = AudioRecorder()
+        val session = toSetupSent(audio)
+        val replaced = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "90", cseq = "8"), 2_000)
+        assertEquals(4, replaced.size, "$replaced")
+        assertIs<DmsdpAction.CloseAudioTransport>(replaced[1])
+        assertEquals("77", assertIs<DmsdpEvent.AudioSessionTornDown>(replaced[2]).dataSessionId)
+        assertEquals(AudioEndReason.REPLACED, audio.only<AudioEvent.Ended>().reason)
+        assertEquals(0, session.pendingSetupCount(), "旧会话的待应答映射随结束清掉")
+
+        val stale = session.feed(DmsdpChannel.CONTROL, phone.encryptedText("DMSDP/1.0 200 OK\r\nCSeq: 2\r\n\r\n"), 2_050)
+        assertIs<DmsdpEvent.UnhandledControlMessage>(stale.single(), "旧会话的 SETUP 应答已作废")
+
+        val setupText = text(session.audioListenersReady(40200, 2_100).single())
+        assertTrue(
+            setupText.startsWith("SETUP * DMSDP/1.0") && "DataSessionID: 90" in setupText &&
+                "CSeq: 3\r\n" in setupText && "client_port=40200--1" in setupText,
+            setupText,
+        )
+        assertEquals(1, session.pendingSetupCount())
+        val answer = session.feed(
+            DmsdpChannel.CONTROL,
+            phone.encryptedText("DMSDP/1.0 200 OK\r\nCSeq: 3\r\nServiceID: speaker1\r\nTransport: RTP/AVP/TCP;unicast;server_port=50000\r\n\r\n"),
+            2_150,
+        )
+        assertEquals("90", assertIs<DmsdpEvent.AudioSessionEstablished>(answer.single()).dataSessionId)
+        assertEquals(listOf("77", "90"), audio.events.filterIsInstance<AudioEvent.Requested>().map { it.stream.dataSessionId })
+    }
 }

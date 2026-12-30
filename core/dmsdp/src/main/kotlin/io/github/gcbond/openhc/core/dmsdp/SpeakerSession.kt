@@ -403,8 +403,7 @@ internal class SpeakerSession(
                 active.answer = null
                 active.statusCode = null
                 active.acceptedAtMillis = -1L
-                val pending = setups.entries.iterator()
-                while (pending.hasNext()) if (pending.next().value === active) pending.remove()
+                removePendingSetups(active)
                 note(active.info, "手机重复触发同一个数据会话且旧连接已结束，已回 200，重新监听数据端口")
                 out?.add(DmsdpAction.OpenAudioListeners(active.info.transport))
             } else if (active.port != 0) {
@@ -482,11 +481,18 @@ internal class SpeakerSession(
 
     private fun sendSetup(stream: Stream, nowMillis: Long) {
         val target = out ?: return
+        // 重发 SETUP 前丢掉同一会话旧的待应答 CSeq，避免对端重复触发时映射无限增长、迟到应答错配。
+        removePendingSetups(stream)
         val cseq = nextCSeq()
         setups[cseq.toString()] = stream
         stream.setupAtMillis = nowMillis
         sendText(setupMessage(stream.info.dataSessionId, cseq, stream.port, stream.info.transport, stream.info.codec), target)
         emit(AudioEvent.SetupSent(stream.info, stream.port, cseq, stream.info.codec))
+    }
+
+    private fun removePendingSetups(stream: Stream) {
+        val pending = setups.entries.iterator()
+        while (pending.hasNext()) if (pending.next().value === stream) pending.remove()
     }
 
     /**
@@ -539,8 +545,7 @@ internal class SpeakerSession(
         }
         stream.data?.finish()
         if (current === stream) current = null
-        val pending = setups.entries.iterator()
-        while (pending.hasNext()) if (pending.next().value === stream) pending.remove()
+        removePendingSetups(stream)
         if (reason != AudioEndReason.SESSION_CLOSED) out?.add(DmsdpAction.CloseAudioTransport)
         out?.event(DmsdpEvent.AudioSessionTornDown(stream.info.dataSessionId, reason.label))
         emit(AudioEvent.Ended(stream.info, reason, summary(stream)))

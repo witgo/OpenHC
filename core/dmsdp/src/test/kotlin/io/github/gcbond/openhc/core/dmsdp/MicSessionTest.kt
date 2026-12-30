@@ -499,4 +499,72 @@ class MicSessionTest {
         assertEquals(emptyList<DmsdpEvent>(), fresh.events(), fresh.toString())
         assertEquals(1, recorder.notes().count { "能力协商：状态码 200，1 个头部" in it })
     }
+
+    /** 没有当前会话时端口就绪：要求关掉，之后的正常流程不受影响。 */
+    @Test
+    fun listenerReadyWithoutSessionClosesTheTransport() {
+        val recorder = MicRecorder()
+        val session = session(recorder)
+        val out = session.micListenerReady(41000)
+        assertEquals(listOf<DmsdpOutput>(DmsdpAction.CloseMicTransport), out)
+        assertTrue(recorder.notes().any { "没有会话" in it }, recorder.notes().toString())
+        assertTrue(recorder.events.none { it is MicEvent.SetupAnswered })
+
+        session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS"), now)
+        session.feed(DmsdpChannel.CONTROL, setup(), now)
+        assertTrue(session.micListenerReady(41000).sends(DmsdpChannel.CONTROL).isNotEmpty(), "之后的正常流程照常回 200")
+    }
+
+    /**
+     * LISTENING / STREAMING 状态下重复/迟到的端口就绪：只记说明，不关在途传输、不重复回 200、不改已开的端口，
+     * 推流和重复 SETUP 的应答都继续用首次就绪的端口。
+     */
+    @Test
+    fun duplicateListenerReadyWhileListeningOrStreamingIsIgnored() {
+        val recorder = MicRecorder()
+        val session = session(recorder)
+        session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS"), now)
+        session.feed(DmsdpChannel.CONTROL, setup(), now)
+        assertEquals(1, session.micListenerReady(41000).sends(DmsdpChannel.CONTROL).size)
+        assertEquals(1, recorder.events.count { it is MicEvent.SetupAnswered })
+
+        val listeningAgain = session.micListenerReady(41001)
+        assertTrue(listeningAgain.isEmpty(), "LISTENING 重复就绪不产生输出: $listeningAgain")
+        assertEquals(1, recorder.events.count { it is MicEvent.SetupAnswered })
+        assertTrue(recorder.notes().any { "重复就绪（state=LISTENING）" in it }, recorder.notes().toString())
+
+        session.onConnected(DmsdpChannel.MIC, now + 10)
+        val streamingAgain = session.micListenerReady(41002)
+        assertTrue(streamingAgain.isEmpty(), "STREAMING 重复就绪不产生输出: $streamingAgain")
+        assertTrue(recorder.notes().any { "重复就绪（state=STREAMING）" in it }, recorder.notes().toString())
+        assertTrue(session.sendMicAudio(ByteArray(640), 0, 640, now + 30).sends(DmsdpChannel.MIC).isNotEmpty(), "连接仍在推流")
+
+        val dupSetup = texts(session.feed(DmsdpChannel.CONTROL, setup(cseq = "21"), now)).single()
+        assertTrue("server_port=41000--1" in dupSetup && "41001" !in dupSetup && "41002" !in dupSetup, dupSetup)
+    }
+
+    /** NEGOTIATING（还没收到 SETUP）就端口就绪：不是这个会话要的端口，以 LISTEN_FAILED 结束并清空当前会话。 */
+    @Test
+    fun listenerReadyBeforeSetupEndsTheNegotiatingStream() {
+        val recorder = MicRecorder()
+        val session = session(recorder)
+        session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS"), now)
+
+        val out = session.micListenerReady(41000)
+        assertEquals(listOf<DmsdpOutput>(DmsdpAction.CloseMicTransport), out.filterIsInstance<DmsdpAction>())
+        val torn = assertIs<DmsdpEvent.MicSessionTornDown>(out.events().single())
+        assertEquals("-42", torn.dataSessionId)
+        assertEquals(MicEndReason.LISTEN_FAILED.label, torn.reason)
+        val stopped = recorder.only<MicEvent.Stopped>()
+        assertEquals(MicEndReason.LISTEN_FAILED, stopped.reason)
+        assertEquals(0, stopped.summary.serverPort)
+        assertFalse(stopped.summary.connected)
+        assertTrue(recorder.notes().any { "在收到 SETUP 前就绪" in it }, recorder.notes().toString())
+
+        assertTrue(session.feed(DmsdpChannel.CONTROL, setup(), now).isEmpty(), "会话已清空，迟到的 SETUP 不应答")
+        assertTrue(recorder.notes().any { "不是当前的麦克风会话" in it }, recorder.notes().toString())
+        val again = session.micListenerReady(41000)
+        assertEquals(listOf<DmsdpOutput>(DmsdpAction.CloseMicTransport), again)
+        assertEquals(1, recorder.notes().count { "没有会话" in it }, recorder.notes().toString())
+    }
 }

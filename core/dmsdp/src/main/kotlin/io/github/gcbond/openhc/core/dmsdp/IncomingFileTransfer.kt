@@ -158,7 +158,7 @@ internal class IncomingFileTransfer(
         when (linkOf(channel)) {
             Link.CONNECTING -> setLink(channel, Link.CONNECTED)
             Link.NONE -> out.add(DmsdpAction.Close(channel))
-            Link.CONNECTED -> throw IllegalStateException("$channel 已经连上了")
+            Link.CONNECTED -> channelError("文件分享连接重复建立（$channel）", out)
         }
     }
 
@@ -191,8 +191,14 @@ internal class IncomingFileTransfer(
             }
         } catch (e: MalformedMessageException) {
             channelError(e.message ?: "文件分享数据格式不对", out)
+        } catch (e: RuntimeException) {
+            // 文件分享自身的意外错误只结束文件分享，不能逃出去把整个 DMSDP 会话当成内部错误结束。
+            channelError("文件分享处理出错（${e.javaClass.simpleName}）", out)
         }
     }
+
+    /** 上层接住未预期异常时调用：整体失败并关闭两条文件连接，不影响 DMSDP 会话。 */
+    fun fail(reason: String, out: DmsdpSession.Outputs) = channelError(reason, out)
 
     // ---------------- 文件控制 TCP ----------------
 
@@ -208,6 +214,9 @@ internal class IncomingFileTransfer(
             val code = (message["cmdType"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
             val content = (message["cmdContent"] as? JsonPrimitive)?.takeIf { it.isString }?.content
             if (code == null || content == null) throw MalformedMessageException("文件控制消息缺少 cmdType 或 cmdContent")
+            if (code < Int.MIN_VALUE.toLong() || code > Int.MAX_VALUE.toLong()) {
+                throw MalformedMessageException("文件控制命令 $code 没有实现")
+            }
             when (code.toInt()) {
                 CMD_OFFER -> onOffer(content, nowMillis, out)
                 CMD_PEER_STARTED -> {
