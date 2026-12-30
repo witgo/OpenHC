@@ -147,7 +147,11 @@ internal class WifiRestorer(
     }
 
     private fun check(userStopped: Boolean, lastCheck: Boolean) {
-        val hotspots = LocalHotspotOwner.existing() ?: return
+        val hotspots = LocalHotspotOwner.existing()
+        if (hotspots == null) {
+            cancelChecks()
+            return
+        }
         val wifiOn = wifiEnabled()
         val decision = WifiRestorePolicy.decide(
             WifiRestorePolicy.Input(
@@ -160,11 +164,13 @@ internal class WifiRestorer(
                 lastCheck = lastCheck,
             ),
         )
-        if (decision.done) hotspots.clearStationNote()
+        if (decision.done) {
+            hotspots.clearStationNote()
+            cancelChecks()
+        }
         when (decision.action) {
             WifiRestoreAction.NONE -> {
                 log("恢复车机 WiFi：不用处理（WiFi ${if (wifiOn) "开着" else "关着"}，热点${if (hotspots.busy) "又在用" else "没在用"}）")
-                cancelChecks()
             }
             WifiRestoreAction.CHECK_LATER -> Unit
             WifiRestoreAction.ENABLE_WIFI -> {

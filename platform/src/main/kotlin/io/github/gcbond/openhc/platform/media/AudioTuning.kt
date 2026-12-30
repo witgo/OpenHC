@@ -127,14 +127,17 @@ class AudioTuning(
     fun trackBytes(sampleRate: Int, frameBytes: Int, minimumBytes: Int): Int =
         maxOf(minimumBytes, framesFor(sampleRate, trackMillis) * frameBytes)
 
-    override fun toString() = "起播 ${startMillis + added}ms、削峰目标 ${targetMillis + added}ms、" +
-        "上限 ${maxMillis + added}ms、音轨约 ${trackMillis}ms、声音延后 +${extraDelayMillis}ms、" +
-        (if (cushionMillis > 0) "无线垫底 +${cushionMillis}ms、" else "") +
-        "低延迟输出${if (lowLatency) "开" else "关"}、音乐声道 ${AudioStreamChoice.label(mediaStream)}、" +
-        "导航声道 ${AudioStreamChoice.label(navigationStream)}、通话声道 ${AudioStreamChoice.label(callStream)}" +
-        (if (callQuieterDb > 0) "、通话调小 ${callQuieterDb}dB" else "") +
-        (if (keepLateData) "、留住晚到的数据（上限再加 ${LATE_HEADROOM_MILLIS}ms，不削峰）" else "") +
-        (if (navigationGainDb > 0) "、导航增益 +${navigationGainDb}dB" else "")
+    override fun toString(): String {
+        val shownMaxMillis = if (keepLateData) targetMillis + added + LATE_HEADROOM_MILLIS else maxMillis + added
+        return "起播 ${startMillis + added}ms、削峰目标 ${targetMillis + added}ms、" +
+            "上限 ${shownMaxMillis}ms、音轨约 ${trackMillis}ms、声音延后 +${extraDelayMillis}ms、" +
+            (if (cushionMillis > 0) "无线垫底 +${cushionMillis}ms、" else "") +
+            "低延迟输出${if (lowLatency) "开" else "关"}、音乐声道 ${AudioStreamChoice.label(mediaStream)}、" +
+            "导航声道 ${AudioStreamChoice.label(navigationStream)}、通话声道 ${AudioStreamChoice.label(callStream)}" +
+            (if (callQuieterDb > 0) "、通话调小 ${callQuieterDb}dB" else "") +
+            (if (keepLateData) "、留住晚到的数据（不削峰）" else "") +
+            (if (navigationGainDb > 0) "、导航增益 +${navigationGainDb}dB" else "")
+    }
 
     companion object {
         const val MAX_EXTRA_DELAY_MILLIS = 1_000

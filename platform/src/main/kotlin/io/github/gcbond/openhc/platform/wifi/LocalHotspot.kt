@@ -268,6 +268,7 @@ class LocalHotspotOwner private constructor(context: Context) {
             if (stage == Stage.ENDED) return
             stage = Stage.ENDED
             handler.removeCallbacks(poll)
+            runs.remove(id)
             log("热点没开成：$message")
             if (!stopped) events.onFailed(message)
         }
@@ -275,6 +276,8 @@ class LocalHotspotOwner private constructor(context: Context) {
         fun lose(message: String) {
             if (stage != Stage.READY) return fail(message)
             stage = Stage.ENDED
+            handler.removeCallbacks(poll)
+            runs.remove(id)
             log(message)
             if (!stopped) events.onLost(message)
         }

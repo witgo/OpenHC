@@ -56,9 +56,10 @@ class MicCapture(
             val bufferBytes: Int,
             val echoCanceler: Boolean?,
             val noiseSuppressor: Boolean?,
+            val outputChannels: Int = 1,
         ) : Event() {
-            override fun toString() = "麦克风开好：音源 $source，采 ${captureRate}Hz 单声道，缓冲 $bufferBytes 字节，" +
-                "回声消除 ${effect(echoCanceler)}，降噪 ${effect(noiseSuppressor)}"
+            override fun toString() = "麦克风开好：音源 $source，采 ${captureRate}Hz，输出 ${outputChannels} 声道，" +
+                "缓冲 $bufferBytes 字节，回声消除 ${effect(echoCanceler)}，降噪 ${effect(noiseSuppressor)}"
         }
 
         class OpenFailed(val reason: String) : Event() {
@@ -121,11 +122,15 @@ class MicCapture(
     private var thread: Thread? = null
     private var started = false
 
+    /** 已经 [close]：start 在打开期间被并发关闭时据此放弃启动，不再留下 AudioRecord/采集线程。 */
+    private var closed = false
+
     /** 开 AudioRecord、开始采集。只能调用一次；开不了返回 false（原因经 [Listener] 报出）。 */
     fun start(): Boolean {
         synchronized(lock) {
             check(!started) { "start 只能调用一次" }
             started = true
+            if (closed) return false
         }
         val opened = open() ?: return false
         val rec = opened.record
@@ -135,38 +140,67 @@ class MicCapture(
             rec.startRecording()
         } catch (e: RuntimeException) {
             releaseAll(rec)
-            listener.onEvent(Event.OpenFailed("开始录音失败：${e.javaClass.simpleName}：${e.message}"))
+            notify(Event.OpenFailed("开始录音失败：${e.javaClass.simpleName}：${e.message}"))
             return false
         }
         if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
             releaseAll(rec)
-            listener.onEvent(Event.OpenFailed("开始录音后状态不对（多半被别的应用占着）"))
+            notify(Event.OpenFailed("开始录音后状态不对（多半被别的应用占着）"))
             return false
         }
-        synchronized(lock) {
-            record = rec
-            running = true
-        }
-        listener.onEvent(Event.Opened(opened.source, opened.rate, opened.bufferBytes, echoState, noiseState))
         val worker = Thread({ loop(rec, opened.rate) }, "OpenHC-MicCapture")
-        thread = worker
-        worker.start()
+        val accepted = try {
+            synchronized(lock) {
+                if (closed) {
+                    false
+                } else {
+                    record = rec
+                    running = true
+                    thread = worker
+                    worker.start()
+                    true
+                }
+            }
+        } catch (e: RuntimeException) {
+            synchronized(lock) {
+                record = null
+                running = false
+                thread = null
+            }
+            releaseAll(rec)
+            notify(Event.OpenFailed("启动采集线程失败：${e.javaClass.simpleName}：${e.message}"))
+            return false
+        }
+        if (!accepted) {
+            try {
+                rec.stop()
+            } catch (e: RuntimeException) {
+                // 还没启动或已经释放。
+            }
+            releaseAll(rec)
+            return false
+        }
+        if (synchronized(lock) { !closed }) {
+            notify(Event.Opened(opened.source, opened.rate, opened.bufferBytes, echoState, noiseState, format.channels))
+        }
         return true
     }
 
     /** 停止采集、等采集线程退出（最多 [JOIN_MILLIS]）；只有线程确认退出后才释放 AudioRecord。可以重复调用。 */
     override fun close() {
         val rec: AudioRecord?
+        val worker: Thread?
         synchronized(lock) {
+            closed = true
             running = false
             rec = record
+            worker = thread
         }
         try {
             rec?.stop()
         } catch (e: RuntimeException) {
             // 没在录音或已经释放都没关系。
         }
-        val worker = thread
         if (worker != null && worker !== Thread.currentThread()) worker.join(JOIN_MILLIS)
         // 采集线程还在读时不能释放：它退出时会在 finally 里自己释放。
         if (worker == null || !worker.isAlive) {
@@ -198,7 +232,7 @@ class MicCapture(
                     failures += "$sourceName ${rate}Hz：${e.message}"
                     continue
                 } catch (e: SecurityException) {
-                    listener.onEvent(Event.OpenFailed("没有录音权限"))
+                    notify(Event.OpenFailed("没有录音权限"))
                     return null
                 }
                 if (rec.state == AudioRecord.STATE_INITIALIZED) return Opened(rec, sourceName, rate, bufferBytes)
@@ -206,7 +240,7 @@ class MicCapture(
                 failures += "$sourceName ${rate}Hz 初始化失败"
             }
         }
-        listener.onEvent(Event.OpenFailed(failures.joinToString("；")))
+        notify(Event.OpenFailed(failures.joinToString("；")))
         return null
     }
 
@@ -264,7 +298,7 @@ class MicCapture(
                 val n = rec.read(input, 0, inputFrames)
                 if (n < 0) {
                     readErrors++
-                    if (readErrors <= MAX_READ_ERROR_EVENTS) listener.onEvent(Event.ReadFailed(n))
+                    if (readErrors <= MAX_READ_ERROR_EVENTS) notify(Event.ReadFailed(n))
                     if (n == AudioRecord.ERROR_INVALID_OPERATION || n == ERROR_DEAD_OBJECT) break
                     Thread.sleep(READ_ERROR_PAUSE_MILLIS)
                     continue
@@ -288,7 +322,7 @@ class MicCapture(
                     } catch (e: RuntimeException) {
                         sinkErrors++
                         if (sinkErrors <= MAX_SINK_ERROR_EVENTS) {
-                            listener.onEvent(Event.SinkFailed("${e.javaClass.simpleName}：${e.message}"))
+                            notify(Event.SinkFailed("${e.javaClass.simpleName}：${e.message}"))
                         }
                         if (sinkErrors >= MAX_SINK_ERRORS) {
                             // 下游持续出错（例如编码器坏了）：停止采集并上报，不守着坏管线空转。
@@ -301,7 +335,7 @@ class MicCapture(
                     chunks++
                     // 开头 1 秒报一次电平，之后每 10 秒一次：分得清「采到的是静音」和「送出去了对方没收」。
                     if (chunks == LEVEL_FIRST_CHUNKS || windowChunks >= LEVEL_EVERY_CHUNKS) {
-                        listener.onEvent(Event.Level(windowChunks, windowPeak, windowSilent))
+                        notify(Event.Level(windowChunks, windowPeak, windowSilent))
                         windowChunks = 0
                         windowPeak = 0
                         windowSilent = 0
@@ -315,7 +349,16 @@ class MicCapture(
                     releaseAll(rec)
                 }
             }
-            listener.onEvent(Event.Stopped(chunks, readErrors, sinkErrors, peak, silent))
+            notify(Event.Stopped(chunks, readErrors, sinkErrors, peak, silent))
+        }
+    }
+
+    /** 监听器是调用方代码：抛异常也只忽略，不能把采集线程或 start() 带崩。 */
+    private fun notify(event: Event) {
+        try {
+            listener.onEvent(event)
+        } catch (e: RuntimeException) {
+            // 回调出错不影响采集生命周期。
         }
     }
 

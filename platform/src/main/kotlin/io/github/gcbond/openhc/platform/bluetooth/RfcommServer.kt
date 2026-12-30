@@ -146,6 +146,9 @@ class RfcommServer(
             if (isConnectionClosed()) return
             // 对端关闭时安卓的蓝牙 socket 不返回 -1，而是抛出带「read return: -1」的异常。
             if (e.message?.contains(PEER_CLOSED_TEXT) == true) events.onClosed() else events.onConnectionError("读失败：${describe(e)}")
+        } finally {
+            // 对端关闭或读出错后主动收尾：唤醒写线程并关闭 socket，不能等上层记得调用 closeConnection。
+            if (!isConnectionClosed()) closeConnection()
         }
     }
 
@@ -165,7 +168,15 @@ class RfcommServer(
             val sinceWrite = SystemClock.elapsedRealtime() - lastWriteAt
             if (lastWriteAt != 0L && sinceWrite < LINGER_MS) sleepQuietly(LINGER_MS - sinceWrite)
         } catch (e: IOException) {
-            if (!isConnectionClosed()) events.onConnectionError("写失败：${describe(e)}")
+            if (!isConnectionClosed()) {
+                try {
+                    events.onConnectionError("写失败：${describe(e)}")
+                } catch (_: RuntimeException) {
+                    // 回调出错也要继续收尾。
+                } finally {
+                    closeConnection()
+                }
+            }
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
         }

@@ -487,7 +487,12 @@ class AudioPlayer(
         try {
             val index = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
             if (index >= 0) {
-                val input: ByteBuffer = codec.getInputBuffer(index) ?: return
+                val input: ByteBuffer? = codec.getInputBuffer(index)
+                if (input == null) {
+                    // 已经取出的输入缓冲索引不能丢：按解码器错误释放重来，避免缓冲永久占住。
+                    decoderFailed("取不到解码器输入缓冲")
+                    return
+                }
                 input.clear()
                 input.put(unit, from, to - from)
                 codec.queueInputBuffer(index, 0, to - from, presentationUs, 0)
@@ -542,17 +547,21 @@ class AudioPlayer(
             when {
                 index >= 0 -> {
                     wait = 0L
-                    if (info.size > 0) {
-                        val output = codec.getOutputBuffer(index)
-                        if (output != null) {
-                            if (pcm.size < info.size) pcm = ByteArray(info.size)
-                            output.position(info.offset)
-                            output.get(pcm, 0, info.size)
-                            decoderOutFrames += info.size / trackFrameBytes
-                            writePcm(pcm, 0, info.size)
+                    try {
+                        if (info.size > 0) {
+                            val output = codec.getOutputBuffer(index)
+                            if (output != null) {
+                                if (pcm.size < info.size) pcm = ByteArray(info.size)
+                                output.position(info.offset)
+                                output.get(pcm, 0, info.size)
+                                decoderOutFrames += info.size / trackFrameBytes
+                                writePcm(pcm, 0, info.size)
+                            }
                         }
+                    } finally {
+                        // 取缓冲、读写或写音轨出错时也要归还输出缓冲，否则解码器输出槽会一直占着。
+                        codec.releaseOutputBuffer(index, false)
                     }
-                    codec.releaseOutputBuffer(index, false)
                 }
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val out = codec.outputFormat

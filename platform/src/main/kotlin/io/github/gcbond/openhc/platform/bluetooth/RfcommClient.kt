@@ -211,6 +211,9 @@ class RfcommClient(
         } catch (e: IOException) {
             if (isClosed()) return
             if (e.message?.contains(PEER_CLOSED_TEXT) == true) events.onClosed() else events.onConnectionError("读失败：${describe(e)}")
+        } finally {
+            // 对端关闭或读出错后主动收尾：唤醒写线程并关闭 socket。
+            if (!isClosed()) close()
         }
     }
 
@@ -227,7 +230,15 @@ class RfcommClient(
             val sinceWrite = SystemClock.elapsedRealtime() - lastWriteAt
             if (lastWriteAt != 0L && sinceWrite < LINGER_MS) sleepQuietly(LINGER_MS - sinceWrite)
         } catch (e: IOException) {
-            if (!isClosed()) events.onConnectionError("写失败：${describe(e)}")
+            if (!isClosed()) {
+                try {
+                    events.onConnectionError("写失败：${describe(e)}")
+                } catch (_: RuntimeException) {
+                    // 回调出错也要继续收尾。
+                } finally {
+                    close()
+                }
+            }
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
         }

@@ -31,6 +31,7 @@ class MediaKeySession(context: Context, tag: String, private val listener: Liste
     }
 
     private val session = MediaSession(context.applicationContext ?: context, tag)
+    @Volatile
     private var closed = false
 
     init {
@@ -47,6 +48,7 @@ class MediaKeySession(context: Context, tag: String, private val listener: Liste
         session.isActive = true
     }
 
+    @Synchronized
     override fun close() {
         if (closed) return
         closed = true

@@ -77,8 +77,9 @@ object AnnexB {
     }
 
     /**
-     * RBSP → NAL 载荷：`00 00` 后面出现 `00`～`03` 时插入防竞争字节 `03`；
-     * RBSP 以 `00` 结尾时末尾再补一个 `03`。
+     * RBSP → NAL 载荷：`00 00` 后面出现 `00`～`03` 时插入防竞争字节 `03`。
+     * 末尾不再额外补 `03`：否则单 `00` 结尾时会被补成 `00 03`，与 unescape 不再互逆，
+     * 而且把普通 `00 03` 字节对也变成歧义输入。
      */
     fun escape(rbsp: ByteArray, offset: Int = 0, length: Int = rbsp.size - offset): ByteArray {
         require(offset >= 0 && length >= 0 && offset + length <= rbsp.size) { "范围非法" }
@@ -94,7 +95,6 @@ object AnnexB {
             out[size++] = b.toByte()
             zeros = if (b == 0) zeros + 1 else 0
         }
-        if (length > 0 && rbsp[offset + length - 1].toInt() == 0) out[size++] = 3
         return out.copyOf(size)
     }
 

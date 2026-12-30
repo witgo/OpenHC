@@ -167,12 +167,18 @@ internal class NcmUsbLink private constructor(
         }
 
         private fun closeQuietly(connection: UsbDeviceConnection, vararg interfaces: UsbInterface) {
-            try {
-                for (iface in interfaces) connection.releaseInterface(iface)
-            } catch (e: RuntimeException) {
-                // 照样关连接。
+            for (iface in interfaces) {
+                try {
+                    connection.releaseInterface(iface)
+                } catch (e: RuntimeException) {
+                    // 一个接口释放失败也要继续释放另一个，并照样关连接。
+                }
             }
-            connection.close()
+            try {
+                connection.close()
+            } catch (e: RuntimeException) {
+                // 关连接失败没有更多可做的。
+            }
         }
     }
 }

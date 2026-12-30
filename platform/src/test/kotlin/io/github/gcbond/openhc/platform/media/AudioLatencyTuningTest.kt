@@ -55,6 +55,41 @@ class AudioLatencyTuningTest {
     }
 
     @Test
+    fun keepLateDataMaxInToStringMatchesMaxFrames() {
+        // 依据 AudioTuning.toString 的 shownMaxMillis 与 maxFrames 同一公式：
+        // keepLateData 时上限 = targetMillis + extraDelayMillis + cushionMillis + LATE_HEADROOM_MILLIS，
+        // 否则 = maxMillis + extraDelayMillis + cushionMillis；文案里的“上限”必须与实际阈值一致。
+        fun shownMaxMillis(tuning: AudioTuning): Int {
+            val text = tuning.toString()
+            val match = assertNotNull(Regex("、上限 (\\d+)ms、").find(text), text)
+            return match.groupValues[1].toInt()
+        }
+
+        val normal = AudioTuning(extraDelayMillis = 100).withCushion(300, keepLate = false)
+        assertEquals(700, shownMaxMillis(normal), "上限 = 300 + 100 + 300")
+        assertEquals(AudioTuning.framesFor(48_000, 700), normal.maxFrames(48_000))
+        assertEquals(AudioTuning.framesFor(48_000, 500), normal.targetFrames(48_000))
+        assertTrue("留住晚到" !in normal.toString())
+
+        val keepLate = normal.withCushion(300, keepLate = true)
+        assertEquals(2_500, shownMaxMillis(keepLate), "上限 = 100 + 100 + 300 + 2000")
+        assertEquals(AudioTuning.framesFor(48_000, 2_500), keepLate.maxFrames(48_000))
+        assertEquals(AudioTuning.framesFor(48_000, 500), keepLate.targetFrames(48_000))
+        assertTrue("留住晚到的数据（不削峰）" in keepLate.toString(), keepLate.toString())
+        assertTrue("上限再加" !in keepLate.toString(), "不再重复描述上限")
+
+        val defaultKeepLate = AudioTuning(keepLateData = true)
+        assertEquals(2_100, shownMaxMillis(defaultKeepLate), "默认目标 100 + 2000")
+        assertEquals(100_800, defaultKeepLate.maxFrames(48_000), "2100ms @ 48kHz")
+        assertEquals(AudioTuning.framesFor(48_000, 2_100), defaultKeepLate.maxFrames(48_000))
+
+        val customTarget = AudioTuning(targetMillis = 150, maxMillis = 400, keepLateData = true)
+        assertEquals(2_150, shownMaxMillis(customTarget), "上限跟随 targetMillis 而不是 maxMillis")
+        assertEquals(AudioTuning.framesFor(48_000, 2_150), customTarget.maxFrames(48_000))
+        assertTrue("上限 400ms" !in customTarget.toString(), "留住晚到时不再显示旧的 maxMillis")
+    }
+
+    @Test
     fun tuningRejectsBadValues() {
         assertFailsWith<IllegalArgumentException> { AudioTuning(startMillis = 0) }
         assertFailsWith<IllegalArgumentException> { AudioTuning(startMillis = 120, targetMillis = 100) }
