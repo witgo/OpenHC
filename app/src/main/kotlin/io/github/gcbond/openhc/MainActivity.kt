@@ -469,6 +469,8 @@ private fun AppRoot(
             reminderWhileProjecting = state.phase == Phase.PROJECTING || wirelessProjecting
         }
         host.wirelessIfCreated?.onSettingsClosed()
+        // 设置页改过的项写回快照，回到首页/下次打开设置页直接读到新值。
+        host.settings.refresh()
         screen = Screen.HOME
     }
     // 返回键：设置页、投屏页都回首页；投屏时连接保持，可以再回到投屏画面。

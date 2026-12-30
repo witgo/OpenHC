@@ -26,8 +26,7 @@ import androidx.compose.ui.unit.dp
 import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.settings.WirelessNetworkPreferences
-import io.github.gcbond.openhc.settings.WirelessPreferences
-import io.github.gcbond.openhc.wifi.CarHotspotAutoPreferences
+import io.github.gcbond.openhc.settings.WirelessSettingsSnapshot
 import io.github.gcbond.openhc.wireless.WirelessUiState
 
 // 无线连接里 WiFi 那一段（车机开热点）：设置页「连接方式」组里的「退出后恢复车机 WiFi」、
@@ -56,14 +55,12 @@ internal fun RestoreWifiSetting() {
  * 读到的是新值）。
  */
 @Composable
-internal fun wirelessNetworkText(state: WirelessUiState): String {
-    val context = LocalContext.current
-    val prefs = remember(context) { WirelessPreferences(context) }
-    val direct = if (state.active) state.direct else prefs.usesWifiDirect
+internal fun wirelessNetworkText(state: WirelessUiState, wireless: WirelessSettingsSnapshot): String {
+    val direct = if (state.active) state.direct else wireless.wifiDirect
     return stringResource(
         when {
             direct -> R.string.wireless_network_line_direct
-            prefs.carHotspot -> if (CarHotspotAutoPreferences(context).enabled) {
+            wireless.carHotspot -> if (wireless.carHotspotAuto) {
                 R.string.wireless_network_line_car_auto
             } else {
                 R.string.wireless_network_line_car

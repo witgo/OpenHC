@@ -31,9 +31,10 @@ import kotlin.concurrent.withLock
  * - 文件满 [MAX_FILE_BYTES] 就换成 [PREVIOUS]（旧的删掉），最多两份。
  * - 启动时把系统崩溃缓冲里本应用的记录（上次崩溃的堆栈）存进 [CRASH]。
  *
- * 线程：两个后台线程（写文件、读 `logcat`）；[flush] 和读文件的方法可在任意线程调。
+ * 线程：两个后台线程（写文件、读 `logcat`）；[flush] 和读文件的方法可在任意线程调。目录和文件由后台线程首次写入时创建，
+ * 不在主线程做 I/O；`logcat` 读到的系统日志也排进同一个有界队列，由写文件线程统一按批写、每批 flush 一次。
  * 锁的顺序：先 [fileLock] 再 [queueLock]；打日志的线程只拿 [queueLock]。所有排队的行（含诊断记录自己的标记行）
- * 都在持有 [fileLock] 时整批取出写掉，所以按排队的先后写进文件；`logcat` 读到的系统日志另外直接写，会比实际晚一点。
+ * 都在持有 [fileLock] 时整批取出写掉，所以按排队的先后写进文件。
  */
 internal object LogRecorder {
     private const val TAG = "OpenHC-Diag"
@@ -66,17 +67,16 @@ internal object LogRecorder {
 
     private val pid = Process.myPid()
 
-    /** 开始记（应用启动时调一次；再调不做什么）。 */
+    /** 开始记（应用启动时调一次；再调不做什么）。目录建和开文件放到写文件线程，不在主线程做 I/O。 */
     fun start(context: Context) {
         synchronized(fileLock) {
             if (dir != null) return
-            dir = File(context.filesDir, DIR).apply { mkdirs() }
-            openWriter()
+            dir = File(context.filesDir, DIR)
         }
         // 先接上自己的日志，之后打的每一行都不再依赖 logcat。
         Log.sink = Log.Sink { priority, tag, message, error -> enqueue(priority, tag, message, error) }
         mark("进程 $pid 开始记录")
-        Thread({ drainLoop() }, "OpenHC-LogWriter").apply { isDaemon = true }.start()
+        Thread({ writerLoop() }, "OpenHC-LogWriter").apply { isDaemon = true }.start()
         Thread({ logcatLoop() }, "OpenHC-LogRecorder").apply { isDaemon = true }.start()
     }
 
@@ -92,6 +92,7 @@ internal object LogRecorder {
     /** 把队列里和缓冲里还没写进文件的行写进去（导出前调）。 */
     fun flush() {
         synchronized(fileLock) {
+            ensureOpen()
             writeQueued()
             flushQuietly()
         }
@@ -115,8 +116,21 @@ internal object LogRecorder {
         }
     }
 
-    /** 写文件线程：有新行就写，写完一批 flush 一次。 */
-    private fun drainLoop() {
+    /** 读 logcat 的线程把系统日志也排进同一个有界队列，由写文件线程统一写、按批 flush。 */
+    private fun enqueueRaw(line: String) {
+        queueLock.withLock {
+            if (queued.size + 1 > MAX_QUEUED_LINES) {
+                dropped++
+            } else {
+                queued.add(line)
+            }
+            queueNotEmpty.signal()
+        }
+    }
+
+    /** 写文件线程：首次先开目录和文件（不在主线程做 I/O），之后有新行就写，写完一批 flush 一次。 */
+    private fun writerLoop() {
+        synchronized(fileLock) { ensureOpen() }
         while (true) {
             try {
                 queueLock.withLock {
@@ -126,6 +140,7 @@ internal object LogRecorder {
                 return
             }
             synchronized(fileLock) {
+                ensureOpen()
                 writeQueued()
                 flushQuietly()
             }
@@ -147,6 +162,7 @@ internal object LogRecorder {
     }
 
     private fun logcatLoop() {
+        synchronized(fileLock) { ensureOpen() }
         saveCrashBuffer()
         var restarts = 0
         while (true) {
@@ -185,10 +201,8 @@ internal object LogRecorder {
                     val line = reader.readLine() ?: break
                     if (filterLines && !DiagnosticsReport.fromProcess(line, ownPid)) continue
                     if (DiagnosticsReport.writtenDirectly(line)) continue
-                    synchronized(fileLock) {
-                        writeLine(line)
-                        flushQuietly()
-                    }
+                    // 交给统一的写文件线程：不在 logcat 线程里逐行拿文件锁并 flush。
+                    enqueueRaw(line)
                 }
             }
         } catch (e: IOException) {
@@ -204,7 +218,19 @@ internal object LogRecorder {
 
     private fun markLine(text: String): String = "===== ${now()} OpenHC 诊断记录：$text ====="
 
-    private fun now(): String = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+    /** 每条日志都要格式化时间：按线程复用格式化器和日期对象，不每行新建。 */
+    private val timeFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    }
+    private val timeDate = object : ThreadLocal<Date>() {
+        override fun initialValue(): Date = Date()
+    }
+
+    private fun now(): String {
+        val date = timeDate.get()!!
+        date.time = System.currentTimeMillis()
+        return timeFormat.get()!!.format(date)
+    }
 
     /** 调用时持有 [fileLock]。 */
     private fun flushQuietly() {
@@ -215,17 +241,24 @@ internal object LogRecorder {
         }
     }
 
-    /** 调用时持有 [fileLock]。不 flush：由调用方按批 flush（写文件线程每批一次，读 logcat 每行一次，导出前一次）。 */
+    /** 调用时持有 [fileLock]。不逐行 flush：由调用方按批 flush（写文件线程每批一次，导出前一次）。 */
     private fun writeLine(line: String) {
         val w = writer ?: return
         try {
             w.write(line)
             w.write("\n")
-            written += line.toByteArray(Charsets.UTF_8).size + 1L
+            written += DiagnosticsReport.utf8Length(line) + 1L
             if (written >= MAX_FILE_BYTES) rotate()
         } catch (e: IOException) {
             // 写满或者文件出问题：丢这一行，下一行再试。
         }
+    }
+
+    /** 调用时持有 [fileLock]：后台线程首次用目录和文件时创建（不在主线程做 I/O）。 */
+    private fun ensureOpen() {
+        val d = dir ?: return
+        if (!d.isDirectory) d.mkdirs()
+        if (writer == null) openWriter()
     }
 
     /** 调用时持有 [fileLock]。 */

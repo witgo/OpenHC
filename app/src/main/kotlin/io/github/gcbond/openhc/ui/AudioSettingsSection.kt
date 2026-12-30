@@ -26,6 +26,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -40,6 +41,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.AudioPreview
@@ -60,22 +62,25 @@ import kotlin.math.roundToInt
 @Composable
 internal fun AudioSettingsSection() {
     val context = LocalContext.current
+    val host = context.applicationContext as OpenHcApp
+    val settings by host.settings.state.collectAsState()
+    val audio = settings.audio
     val prefs = remember(context) { AudioPreferences(context) }
-    var microphone by remember { mutableStateOf(prefs.micEnabled) }
+    var microphone by remember(settings.loaded) { mutableStateOf(audio.micEnabled) }
     var granted by remember { mutableStateOf(MicPermission.granted(context)) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
     val askForMic: () -> Unit = {
         prefs.micPermissionAsked = true
         permission.launch(android.Manifest.permission.RECORD_AUDIO)
     }
-    var enabled by remember { mutableStateOf(prefs.enabled) }
-    var delay by remember { mutableIntStateOf(prefs.delayMillis) }
-    var navigationStream by remember { mutableIntStateOf(prefs.navigationStream) }
-    var navigationGain by remember { mutableIntStateOf(prefs.navigationGainDb) }
-    var mediaStream by remember { mutableIntStateOf(prefs.mediaStream) }
-    var callStream by remember { mutableIntStateOf(prefs.callStream) }
-    var callQuieter by remember { mutableIntStateOf(prefs.callQuieterDb) }
-    var fallbacks by remember { mutableStateOf(prefs.pcmFallbacks().records.filter { it.useAac }) }
+    var enabled by remember(settings.loaded) { mutableStateOf(audio.enabled) }
+    var delay by remember(settings.loaded) { mutableIntStateOf(audio.delayMillis) }
+    var navigationStream by remember(settings.loaded) { mutableIntStateOf(audio.navigationStream) }
+    var navigationGain by remember(settings.loaded) { mutableIntStateOf(audio.navigationGainDb) }
+    var mediaStream by remember(settings.loaded) { mutableIntStateOf(audio.mediaStream) }
+    var callStream by remember(settings.loaded) { mutableIntStateOf(audio.callStream) }
+    var callQuieter by remember(settings.loaded) { mutableIntStateOf(audio.callQuieterDb) }
+    val fallbacks = audio.pcmFallbackRecords.filter { it.useAac }
 
     SettingsGroup(stringResource(R.string.settings_audio)) {
         SwitchRow(
@@ -118,7 +123,7 @@ internal fun AudioSettingsSection() {
             description = stringResource(R.string.settings_audio_navigation_stream_hint),
             usage = AudioUsage.NAVIGATION,
             selected = navigationStream,
-            lowLatency = prefs.lowLatency,
+            lowLatency = audio.lowLatency,
         ) {
             navigationStream = it
             prefs.navigationStream = it
@@ -137,7 +142,7 @@ internal fun AudioSettingsSection() {
             description = stringResource(R.string.settings_audio_media_stream_hint),
             usage = AudioUsage.MEDIA,
             selected = mediaStream,
-            lowLatency = prefs.lowLatency,
+            lowLatency = audio.lowLatency,
         ) {
             mediaStream = it
             prefs.mediaStream = it
@@ -148,7 +153,7 @@ internal fun AudioSettingsSection() {
             description = stringResource(R.string.settings_audio_call_stream_hint),
             usage = AudioUsage.CALL,
             selected = callStream,
-            lowLatency = prefs.lowLatency,
+            lowLatency = audio.lowLatency,
         ) {
             callStream = it
             prefs.callStream = it
@@ -173,8 +178,7 @@ internal fun AudioSettingsSection() {
             } else {
                 for (record in fallbacks) {
                     FallbackRow(record) {
-                        prefs.forgetPcmFallback(record.key)
-                        fallbacks = prefs.pcmFallbacks().records.filter { it.useAac }
+                        host.settings.forgetPcmFallback(record.key)
                     }
                 }
             }

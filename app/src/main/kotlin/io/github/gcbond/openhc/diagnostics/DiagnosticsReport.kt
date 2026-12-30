@@ -88,6 +88,34 @@ internal object DiagnosticsReport {
         else -> '?'
     }
 
+    /**
+     * 不分配字节数组，直接算字符串按 UTF-8 编码后的字节数（和 `toByteArray(Charsets.UTF_8).size` 一致：
+     * 孤立代理字符按替换字符 `?` 算 1 字节）。
+     */
+    fun utf8Length(text: String): Int {
+        var bytes = 0
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                c.code < 0x80 -> bytes += 1
+                c.code < 0x800 -> bytes += 2
+                Character.isHighSurrogate(c) -> {
+                    if (i + 1 < text.length && Character.isLowSurrogate(text[i + 1])) {
+                        bytes += 4
+                        i++
+                    } else {
+                        bytes += 1
+                    }
+                }
+                Character.isLowSurrogate(c) -> bytes += 1
+                else -> bytes += 3
+            }
+            i++
+        }
+        return bytes
+    }
+
     private const val OWN_TAG = "OpenHC"
 
     private val THREADTIME_PID = Regex("^\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d+\\s+(\\d+)\\s+\\d+\\s")

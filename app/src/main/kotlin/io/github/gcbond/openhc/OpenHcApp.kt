@@ -17,6 +17,7 @@ import io.github.gcbond.openhc.wifi.ScanPause
 import io.github.gcbond.openhc.wifi.createCarHotspotAuto
 import io.github.gcbond.openhc.wifi.createScanPause
 import io.github.gcbond.openhc.wireless.WirelessController
+import io.github.gcbond.openhc.settings.SettingsRepository
 import io.github.gcbond.openhc.settings.WirelessPreferences
 import kotlinx.coroutines.flow.StateFlow
 import io.github.gcbond.openhc.wireless.WirelessUiState
@@ -91,6 +92,9 @@ class OpenHcApp : Application() {
     /** 本应用有没有界面在前台。 */
     internal val uiVisibility = UiVisibility()
 
+    /** 设置的预加载仓库：后台读取并发布快照，界面组合期只读快照。 */
+    val settings: SettingsRepository by lazy { SettingsRepository(this) }
+
     /** 开机静默连接：手机连上时把界面带到前台（静默关着时什么都不做）。 */
     private val surfacer by lazy { ProjectionSurfacer(this) }
 
@@ -98,6 +102,8 @@ class OpenHcApp : Application() {
         super.onCreate()
         // 一启动就开始记自己的日志（「设置 → 诊断 → 导出诊断日志」用），越早越能把启动过程记全。
         LogRecorder.start(this)
+        // 设置先在后台读一遍，界面组合期只读快照，不在主线程解析 JSON/首次加载 SharedPreferences。
+        settings.preload()
         registerActivityLifecycleCallbacks(uiVisibility)
         // 有线开始时无线让出等回连，有线结束后无线再回到等待。
         wiredMirror = MirrorHost(

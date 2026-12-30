@@ -20,14 +20,18 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.wireless.AutoHold
 import io.github.gcbond.openhc.wireless.WirelessNotice
@@ -161,7 +165,9 @@ private fun ScanTexts(state: WirelessUiState) {
     Line(stringResource(R.string.home_connect_or_cable), Palette.Muted)
     if (state.addressMismatch) Line(stringResource(R.string.wireless_warning_manual_address), Palette.Warn)
     state.notice?.let { Line(wirelessNoticeText(it), Palette.Warn) }
-    Line(wirelessNetworkText(state), Palette.Muted)
+    val host = LocalContext.current.applicationContext as OpenHcApp
+    val settings by host.settings.state.collectAsState()
+    Line(wirelessNetworkText(state, settings.wireless), Palette.Muted)
     state.beacon?.let { wirelessBeaconText(it) }?.let { Line(it, Palette.Muted) }
 }
 
@@ -173,7 +179,9 @@ private const val QR_EXTRA_QUIET = 0.04f
 internal fun WirelessStatusBody(state: WirelessUiState) {
     val compact = LocalCompact.current
     BodyText(wirelessHint(state))
-    Line(wirelessNetworkText(state), Palette.Muted)
+    val host = LocalContext.current.applicationContext as OpenHcApp
+    val settings by host.settings.state.collectAsState()
+    Line(wirelessNetworkText(state, settings.wireless), Palette.Muted)
     state.pinCode?.let { pin ->
         BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 14.dp)) {
             val (box, gap) = QrPinLayout.pinRow(

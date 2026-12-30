@@ -25,6 +25,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,12 +39,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.gcbond.openhc.BuildConfig
 import io.github.gcbond.openhc.IdentityLoader
+import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.connection.ConnectionUiState
 import io.github.gcbond.openhc.connection.Notice
 import io.github.gcbond.openhc.connection.Phase
 import io.github.gcbond.openhc.connection.Step
-import io.github.gcbond.openhc.settings.WirelessPreferences
+import io.github.gcbond.openhc.settings.WirelessSettingsSnapshot
 import io.github.gcbond.openhc.wireless.AutoHold
 import io.github.gcbond.openhc.wireless.WirelessNotice
 import io.github.gcbond.openhc.wireless.WirelessPhase
@@ -81,10 +84,11 @@ internal fun HomeScreen(
     onOpenSettings: () -> Unit,
 ) {
     val context = LocalContext.current
-    val prefs = remember(context) { WirelessPreferences(context) }
+    val host = context.applicationContext as OpenHcApp
+    val settings by host.settings.state.collectAsState()
     val identityLoaded = identity is IdentityLoader.Result.Loaded
-    // 设置是在设置页里改的，回到首页时首页重新组合，这里每次读到的都是新值。
-    val wiredOnly = prefs.wiredOnly
+    // 设置是在设置页里改的，回到首页时仓库刷新快照，首页重新组合后读到新值。
+    val wiredOnly = settings.wiredOnly
     val wiredState = wired.withoutIdentityNotice()
     BoxWithConstraints(
         Modifier
@@ -116,6 +120,7 @@ internal fun HomeScreen(
                     wiredOnly,
                     actions,
                     wirelessActions,
+                    settings.wireless,
                     onShowProjection,
                     fillHeight = fill,
                     wide = wide,
@@ -123,7 +128,7 @@ internal fun HomeScreen(
                         .fillMaxWidth()
                         .padding(top = gap, bottom = if (compact) 8.dp else 12.dp),
                 )
-                HomeFooter(prefs)
+                HomeFooter(settings.wireless)
             }
         }
     }
@@ -154,6 +159,7 @@ private fun ConnectCard(
     wiredOnly: Boolean,
     actions: HomeActions,
     wirelessActions: WirelessActions,
+    wirelessSettings: WirelessSettingsSnapshot,
     onShowProjection: () -> Unit,
     fillHeight: Boolean,
     wide: Boolean,
@@ -188,7 +194,7 @@ private fun ConnectCard(
             else -> Hero(
                 fillHeight,
                 top = { Ways(wiredOnly, wide) },
-                body = { IdleLines(wireless, wiredOnly) },
+                body = { IdleLines(wireless, wiredOnly, wirelessSettings) },
                 buttons = { IdleButtons(wired, wireless, identityLoaded, wiredOnly, actions, wirelessActions) },
                 buttonsFirst = true,
             )
@@ -330,11 +336,11 @@ private fun WayTile(glyph: ImageVector, title: String, text: String, modifier: M
 
 /** 空闲时的小字：车机蓝牙和无线方式（或只用数据线），自动连接的情况（只是说明的那些）。要处理的事在上方提示条里。 */
 @Composable
-private fun IdleLines(wireless: WirelessUiState, wiredOnly: Boolean) {
+private fun IdleLines(wireless: WirelessUiState, wiredOnly: Boolean, wirelessSettings: WirelessSettingsSnapshot) {
     if (wiredOnly) {
         Line(stringResource(R.string.home_connect_wired_only_note), Palette.Muted)
     } else {
-        Line(stringResource(R.string.wireless_tagline) + " " + wirelessNetworkText(wireless), Palette.Muted)
+        Line(stringResource(R.string.wireless_tagline) + " " + wirelessNetworkText(wireless, wirelessSettings), Palette.Muted)
         WirelessIdleLines(wireless)
     }
 }
@@ -440,7 +446,7 @@ private fun WiredButtons(state: ConnectionUiState, actions: HomeActions, onShowP
 
 /** 页脚：左边当前模式，右边版本。 */
 @Composable
-private fun HomeFooter(prefs: WirelessPreferences, modifier: Modifier = Modifier) {
+private fun HomeFooter(wireless: WirelessSettingsSnapshot, modifier: Modifier = Modifier) {
     val style = UiType.footer(LocalCompact.current)
     Row(
         modifier
@@ -448,16 +454,16 @@ private fun HomeFooter(prefs: WirelessPreferences, modifier: Modifier = Modifier
             .padding(bottom = if (LocalCompact.current) 8.dp else 14.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
-        Text(stringResource(R.string.home_mode, modeSummary(prefs)), style = style, color = Palette.Muted, modifier = Modifier.weight(1f))
+        Text(stringResource(R.string.home_mode, modeSummary(wireless)), style = style, color = Palette.Muted, modifier = Modifier.weight(1f))
         Text(stringResource(R.string.home_version, BuildConfig.VERSION_NAME), style = style, color = Palette.Muted)
     }
 }
 
-/** 当前模式一句话：「无线 + 有线」或「只用数据线」，后面接开着的自动连接选项。首页页脚和设置页底部共用。 */
+/** 当前模式一句话：「无线 + 有线」或「只用数据线」，后面接开着的自动连接选项。 */
 @Composable
-internal fun modeSummary(prefs: WirelessPreferences): String {
-    if (prefs.wiredOnly) return stringResource(R.string.home_mode_wired_only)
+internal fun modeSummary(wireless: WirelessSettingsSnapshot): String {
+    if (wireless.wiredOnly) return stringResource(R.string.home_mode_wired_only)
     val parts = mutableListOf(stringResource(R.string.home_mode_both))
-    if (prefs.connectOnBluetooth) parts += stringResource(R.string.home_mode_connect_on_bt)
+    if (wireless.connectOnBluetooth) parts += stringResource(R.string.home_mode_connect_on_bt)
     return parts.joinToString(" · ")
 }

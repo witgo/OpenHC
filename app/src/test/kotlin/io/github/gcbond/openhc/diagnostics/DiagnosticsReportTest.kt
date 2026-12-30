@@ -122,4 +122,55 @@ class DiagnosticsReportTest {
     fun sectionTitlesStandOut() {
         assertEquals("\n===== 运行日志 =====\n", DiagnosticsReport.section("运行日志"))
     }
+
+    @Test
+    fun `utf8Length对空串ASCII与多字节文本精确计数`() {
+        val cases = listOf(
+            "" to 0,
+            "a" to 1,
+            "abc" to 3,
+            "é" to 2,
+            "中" to 3,
+            "中文" to 6,
+            "OpenHC 诊断日志" to 19,
+            "A中é😀\n" to 11,
+            "\n\r\t\u0000" to 4,
+        )
+        for ((text, expected) in cases) {
+            assertEquals(expected, DiagnosticsReport.utf8Length(text), "「$text」")
+            assertEquals(text.toByteArray(Charsets.UTF_8).size, DiagnosticsReport.utf8Length(text), "「$text」与 JDK 编码一致")
+        }
+    }
+
+    @Test
+    fun `utf8Length对BMP编码边界精确计数`() {
+        val cases = listOf(
+            "\u0000" to 1,
+            "\u007F" to 1,
+            "\u0080" to 2,
+            "\u07FF" to 2,
+            "\u0800" to 3,
+            "\uFFFF" to 3,
+        )
+        for ((text, expected) in cases) {
+            assertEquals(expected, DiagnosticsReport.utf8Length(text), "码位 %04x".format(text.single().code))
+            assertEquals(text.toByteArray(Charsets.UTF_8).size, DiagnosticsReport.utf8Length(text))
+        }
+    }
+
+    @Test
+    fun `utf8Length对代理对与孤立代理按UTF8替换字节计数`() {
+        val cases = listOf(
+            "😀" to 4,
+            "🚗🛣" to 8,
+            "\uD83D\uDE00" to 4,
+            "\uD800" to 1,
+            "\uDFFF" to 1,
+            "\uDC00\uD800" to 2,
+        )
+        for ((text, expected) in cases) {
+            assertEquals(expected, DiagnosticsReport.utf8Length(text), "「$text」")
+            assertEquals(text.toByteArray(Charsets.UTF_8).size, DiagnosticsReport.utf8Length(text), "「$text」与 JDK 编码一致")
+        }
+    }
 }
