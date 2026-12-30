@@ -95,14 +95,17 @@ import kotlinx.coroutines.flow.update
  * → 平台资源兜底关闭 → 回到空闲，显示原因。和有线不同，没有「拔线重插」：结束后点开始就能再来一次（会出新的二维码）。
  *
  * 自动连接手机（设置「自动连接手机」，默认开；规则在 [ReconnectPolicy]、[ReconnectTriggers]）：只拨用无线连成功过的手机，
- * 由车机主动拨（车机当蓝牙客户端发起，[startReconnect][io.github.gcbond.openhc.core.session.WirelessReceiverSession.startReconnect]），
- * 手机热点关着时手机不弹框直接连。两个触发点：
+ * 由车机主动拨（车机当蓝牙客户端发起）；这次能发 BLE 广播时用
+ * [startWithDial][io.github.gcbond.openhc.core.session.WirelessReceiverSession.startWithDial] 同时开控制监听和广播，
+ * 让手机也能自己连回来；发不了广播就退回只拨号的
+ * [startReconnect][io.github.gcbond.openhc.core.session.WirelessReceiverSession.startReconnect]。手机热点关着时手机不弹框直接连。两个触发点：
  * - 手机的经典蓝牙连上车机（[onPhoneBluetooth]，系统广播经 [BluetoothConnectionReceiver] 转来，本应用没在运行时由系统拉起）；
  * - 界面回到前台（[onAppForeground]，含开机自动打开）：拨最近连成功的那台。一次蓝牙连接只拨一次，用户点了停止也不重拨。
  * 界面不在前台时先把它带到前台再拨（[surfaceUi]）：车主要看到投屏；而且安卓 10 起定位权限只在界面在前台时算数，否则开不了热点。
- * 有线在等插线时，认识的手机蓝牙连上就请有线停下、改走无线。拨号没成就回到空闲，界面上一行说明，不再等。
- * 用户点「开始无线连接」是扫码连接（新手机配对，配对过的手机扫码免输码）。被动等手机回连（「等已配对的手机回连」、BLE 广播）
- * 已不再自动进入，相关代码待删。
+ * 有线在等插线时，认识的手机蓝牙连上就请有线停下、改走无线。拨号没成且发不了广播就回到空闲，界面上一行说明；
+ * 能发广播时保留监听，等手机自己连回来或扫码。
+ * 用户点「开始无线连接」是扫码连接（新手机配对，配对过的手机扫码免输码）。自动回连也会同时开蓝牙控制监听、
+ * 发 BLE 广播，让手机自己连上来；旧的被动等待回连模式已不再自动进入，相关代码待删。
  *
  * WiFi（规则在 [WirelessNetworkPlan]）：车机开本地热点（[LocalHotspotOwner]，安卓 8.0 起才有，更早的车机用不了无线）。
  * 有连接在进行时就先把热点开好留着（车机主动回连要等车机连上手机的蓝牙控制通道之后才开，手机不在时不碰车机 WiFi），
@@ -553,7 +556,7 @@ class WirelessController(
         if (wirelessPrefs.carHotspot && carHotspot == null) {
             return blocked(kind, WirelessNotice.StartFailed(app.getString(R.string.wireless_notice_car_hotspot_missing)), AutoHold.START_FAILED)
         }
-        val beacon = if (kind == Kind.RECONNECT) null else beaconPlan(kind, adapter)
+        val beacon = beaconPlan(kind, adapter)
         val config = try {
             WirelessReceiverConfig(
                 identity = identity,
@@ -635,20 +638,23 @@ class WirelessController(
     }
 
     /**
-     * 这次连接发不发广播、怎么发：等扫码（用户点开始）和被动等手机回连（已不再自动进入）时发：没配对过、或者删了这辆车的
-     * 手机靠广播弹「发现车机」，点连接、输入屏幕上的连接码就能连，不一定要扫码；配对过的手机也能靠它自己连上来。
-     * 车机主动回连不发。还要有广播权限、车机支持；用户点开始时发不了只是少一条路，照样能扫码。不发返回 null。
+     * 这次连接发不发广播、怎么发：用户点开始扫码、车机主动回连时都发。没配对过、或者删了这辆车的手机靠广播弹
+     * 「发现车机」，点连接、输入屏幕上的连接码就能连；配对过的手机也能靠它自己连上来。车机主动回连时拨号照常进行，
+     * 广播只是多给手机一条自己连回来的路。还要有广播权限、车机支持；发不了只是少一条路，照样能扫码/拨号。不发返回 null。
      */
     private fun beaconPlan(kind: Kind, adapter: BluetoothAdapter): ReconnectBeacon.Options? {
-        if (kind == Kind.RECONNECT) return null
         val missing = WirelessPermissions.advertise(Build.VERSION.SDK_INT).filterNot { granted(it) }
         if (missing.isNotEmpty()) {
-            Log.i(TAG, "没有蓝牙广播权限，这次不发广播（只能扫码）")
+            Log.i(TAG, "没有蓝牙广播权限，这次不发广播" + if (kind == Kind.RECONNECT) "（仍会尝试车机拨号）" else "（还能扫码）")
             return null
         }
         val support = BleBeacon.support(adapter)
         if (support !is BleBeacon.Support.Available) {
-            Log.w(TAG, "这台车机发不了 BLE 广播：$support，已配对的手机不能自动回连，只能扫码")
+            Log.w(
+                TAG,
+                "这台车机发不了 BLE 广播：$support" +
+                    if (kind == Kind.RECONNECT) "，回连仍会尝试车机拨号" else "，已配对的手机不能自动回连，只能扫码",
+            )
             return null
         }
         return ReconnectBeacon.Options(
@@ -940,7 +946,7 @@ class WirelessController(
         /** 用户点了开始（或清除配对记录后重新开始）。 */
         MANUAL,
 
-        /** 车机主动回连：车机去拨已配对的手机（手机蓝牙连上车机时、或调试入口），不发广播、不出二维码。 */
+        /** 车机主动回连：车机去拨已配对的手机（手机蓝牙连上车机时、或调试入口），同时开监听、发广播等手机自己连回来。 */
         RECONNECT,
     }
 
@@ -1052,7 +1058,16 @@ class WirelessController(
         )
         val bridge: WirelessRunnerBridge = WirelessRunnerBridge(
             session,
-            reconnect?.let { target -> { now: Long -> session.startReconnect(target.address, target.name, now) } }
+            // 能发广播时，回连也开控制监听（和拨号同时进行）：手机可经 BLE 广播自己连回来，车机主动拨号仍保留。
+            // 控制监听开好后会发 PairingReady，控制器据此启动 BLE 广播；拨不通时保留监听和二维码供扫码兜底。
+            // 发不了广播就保持旧行为，只拨号、不等扫码。
+            reconnect?.let { target ->
+                if (beaconOptions != null) {
+                    { now: Long -> session.startWithDial(target.address, target.name, now) }
+                } else {
+                    { now: Long -> session.startReconnect(target.address, target.name, now) }
+                }
+            }
                 ?: dial?.let { target -> { now: Long -> session.startWithDial(target.address, target.name, now) } }
                 ?: session::start,
         ) { output -> executor.execute(output) }
@@ -1154,7 +1169,13 @@ class WirelessController(
     /** 广播的情况（调度线程上，ReconnectBeacon 回调）。 */
     private fun onBeaconStatus(current: Attempt, status: BeaconStatus) {
         if (current !== attempt || current.finished) return
-        if (status is BeaconStatus.Failed) Log.w(TAG, "[${current.id}] 广播发不了：${status.reason}，已配对的手机不能自动回连，只能扫码")
+        if (status is BeaconStatus.Failed) {
+            Log.w(
+                TAG,
+                "[${current.id}] 广播发不了：${status.reason}" +
+                    if (current.kind == Kind.RECONNECT) "，回连只能靠车机拨号" else "，已配对的手机不能自动回连，只能扫码",
+            )
+        }
         apply(WirelessSignal.Beacon(status))
     }
 

@@ -145,6 +145,26 @@ class WirelessControllerTest {
         assertFalse(field(controller, "waitingForUi") as Boolean)
     }
 
+    @Test
+    fun reconnectAlsoPlansBleBroadcastWhenPermissionAndHardwareAllowIt() {
+        shadowOf(context as Application).grantPermissions(WirelessPermissions.BLUETOOTH_ADVERTISE)
+        ShadowBluetoothAdapter.setIsBluetoothSupported(true)
+        val adapter = BluetoothStatus.adapter(context)
+        assertNotNull(adapter, "前置条件：Robolectric 有蓝牙适配器")
+        shadowOf(adapter).setEnabled(true)
+        shadowOf(adapter).setIsMultipleAdvertisementSupported(true)
+
+        val kindClass = Class.forName("io.github.gcbond.openhc.wireless.WirelessController\$Kind")
+        val reconnect = kindClass.enumConstants!!.first { (it as Enum<*>).name == "RECONNECT" }
+        val plan = WirelessController::class.java
+            .getDeclaredMethod("beaconPlan", kindClass, BluetoothAdapter::class.java)
+            .apply { isAccessible = true }
+            .invoke(WirelessController(context, wiredActive = { false }), reconnect, adapter)
+
+        assertNotNull(plan, "车机主动回连也要发 BLE 广播，让手机能自己连回来")
+        assertTrue((plan as ReconnectBeacon.Options).gatt)
+    }
+
     private fun handler(controller: WirelessController): Handler =
         field(controller, "handler") as Handler
 
