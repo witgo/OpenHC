@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /** 声明给手机的画布、DPI、帧率和关键帧间隔。 */
 class DisplayPlanTest {
@@ -205,6 +206,29 @@ class DisplayPlanTest {
         val window = WindowArea(1680, 1080, 1920, 1080)
         val used = DisplayPlan.usableScreen(screen, fullScreen = false, navigationBarHeight = 100, window = window, measured = null)
         assertEquals(1680 to 980, used.width to used.height, "窗口窄了，高度再让出导航栏")
+        assertEquals(1920 to 980, DisplayPlan.usableScreen(screen, false, 100, null, null).let { it.width to it.height }, "正常高度不回归")
+    }
+
+    @Test
+    fun tinyRemainingHeightIsClampedToTwoEvenPixels() {
+        // 导航栏把剩余高度扣到 0、1、2、3 像素时，声明的高度都要至少 2 且是偶数。
+        for (remaining in 0..3) {
+            val navBar = 4
+            val tiny = screen.copy(height = navBar + remaining)
+            val used = DisplayPlan.usableScreen(tiny, fullScreen = false, navigationBarHeight = navBar, window = null, measured = null)
+            assertEquals(2, used.height, "剩余 ${remaining} 像素")
+            assertTrue(used.height >= 2 && used.height % 2 == 0, "剩余 ${remaining} 像素：至少 2 且是偶数")
+            assertEquals(1920, used.width, "只改高度，宽度不变")
+            assertEquals(240, used.densityDpi)
+            assertEquals(55, used.autoFps)
+        }
+        // 窗口先把高度缩小到 4 像素，导航栏再扣 4 像素：同样落到 2 像素。
+        val window = WindowArea(1680, 4, 1920, 1080)
+        val used = DisplayPlan.usableScreen(screen, fullScreen = false, navigationBarHeight = 4, window = window, measured = null)
+        assertEquals(1680 to 2, used.width to used.height)
+        // 扣完是负数也按 2 像素。
+        val negative = DisplayPlan.usableScreen(screen.copy(height = 3), fullScreen = false, navigationBarHeight = 4, window = null, measured = null)
+        assertEquals(2, negative.height)
     }
 
     @Test

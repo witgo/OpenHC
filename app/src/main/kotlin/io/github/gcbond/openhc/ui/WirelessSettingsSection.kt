@@ -24,6 +24,8 @@ import androidx.compose.ui.unit.dp
 import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.settings.WirelessPreferences
+import io.github.gcbond.openhc.wireless.BluetoothConnectionReceiver
+import io.github.gcbond.openhc.wireless.BluetoothTrigger
 
 /**
  * 无线连接的两项设置在设置页里分在两组：「连接方式」里是只用数据线连接，「启动」里是自动连接手机。切换立即生效。
@@ -33,8 +35,8 @@ import io.github.gcbond.openhc.settings.WirelessPreferences
  */
 @Stable
 internal class WirelessSettingsState(context: Context) {
+    private val app = context.applicationContext as? OpenHcApp
     private val prefs = WirelessPreferences(context)
-    private val controller = (context.applicationContext as? OpenHcApp)?.wireless
 
     var wiredOnly by mutableStateOf(prefs.wiredOnly)
         private set
@@ -56,7 +58,7 @@ internal class WirelessSettingsState(context: Context) {
     fun changeWiredOnly(value: Boolean) {
         wiredOnly = value
         prefs.wiredOnly = value
-        controller?.onWiredOnlyChanged()
+        if (app?.wirelessIfCreated?.let { it.onWiredOnlyChanged(); true } != true) syncBluetoothReceiver()
     }
 
     /** 连接方式：0 自动、1 优先有线、2 优先无线（见 WirelessPreferences）。 */
@@ -91,9 +93,14 @@ internal class WirelessSettingsState(context: Context) {
     fun changeConnectOnBluetooth(value: Boolean) {
         connectOnBluetooth = value
         prefs.connectOnBluetooth = value
-        controller?.onConnectOnBluetoothChanged()
+        if (app?.wirelessIfCreated?.let { it.onConnectOnBluetoothChanged(); true } != true) syncBluetoothReceiver()
     }
 
+    /** 无线控制器还没创建时也要让清单里的蓝牙入口跟着设置启停。 */
+    private fun syncBluetoothReceiver() {
+        val app = app ?: return
+        BluetoothConnectionReceiver.sync(app, BluetoothTrigger.listens(prefs.connectOnBluetooth, prefs.wiredOnly))
+    }
 }
 
 @Composable

@@ -127,6 +127,8 @@ class WirelessController(
      * 自动拨手机看这一项，免得和刚开始的有线同时进行。
      */
     private val phoneOnCable: () -> Boolean = { false },
+    /** 应用对象持有的同一份状态流：界面在控制器创建前就能显示空闲状态。 */
+    stateHolder: WirelessStateHolder = WirelessStateHolder(),
 ) {
 
     /** 前台服务监听：要不要留在前台、通知内容要不要更新。在主线程上回调。 */
@@ -145,20 +147,20 @@ class WirelessController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val trustDir by lazy { File(app.noBackupFilesDir, TRUST_DIR) }
 
-    private val mutableState = MutableStateFlow(WirelessUiState())
+    private val mutableState = stateHolder.mutableState
 
     /** 无线连接页看的状态。 */
-    val state: StateFlow<WirelessUiState> = mutableState.asStateFlow()
+    val state: StateFlow<WirelessUiState> = stateHolder.state
 
-    private val mutableDecoder = MutableStateFlow<VideoDecoder?>(null)
+    private val mutableDecoder = stateHolder.mutableDecoder
 
     /** 当前连接的解码器（协商出投屏参数后才有），投屏页把画面接到它上面。 */
-    val decoder: StateFlow<VideoDecoder?> = mutableDecoder.asStateFlow()
+    val decoder: StateFlow<VideoDecoder?> = stateHolder.decoder
 
-    private val mutableTouchResets = MutableStateFlow(0)
+    private val mutableTouchResets = stateHolder.mutableTouchResets
 
     /** 每次加一，投屏视图就清一次本地触摸状态（回控刚就绪、或发送端报告状态对不上时）。 */
-    val touchResets: StateFlow<Int> = mutableTouchResets.asStateFlow()
+    val touchResets: StateFlow<Int> = stateHolder.touchResets
 
     /** 前台服务应该在前台：有连接期间为 true。 */
     @Volatile
@@ -746,6 +748,7 @@ class WirelessController(
         }
         if (attempt != null || waitingForUi) {
             Log.i(TAG, "已经有连接在进行或在等界面，不拨手机（$why）")
+            giveUp()
             return
         }
         val hold = ReconnectPolicy.hold(reconnectConditions(forDial = true)).takeUnless { it == AutoHold.READY }
@@ -763,6 +766,7 @@ class WirelessController(
                 Log.i(TAG, "有线连接在进行，不拨手机（$why）")
                 setAutoHold(AutoHold.WIRED_ACTIVE)
             }
+            giveUp()
             return
         }
         if (phoneOnCable()) {
@@ -788,7 +792,10 @@ class WirelessController(
         handler.postDelayed({
             waitingForUi = false
             when {
-                attempt != null -> Log.i(TAG, "等界面时已经有连接在进行，不拨了")
+                attempt != null -> {
+                    Log.i(TAG, "等界面时已经有连接在进行，不拨了")
+                    giveUp()
+                }
                 !uiVisible() -> {
                     Log.i(TAG, "界面没能打开（多半缺悬浮窗权限或被系统拦了），这次不拨：开不了热点")
                     setAutoHold(AutoHold.UI_NOT_SHOWN)

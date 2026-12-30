@@ -11,6 +11,7 @@ import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.core.net.toUri
+import io.github.gcbond.openhc.InternalLaunch
 import io.github.gcbond.openhc.MainActivity
 import io.github.gcbond.openhc.connection.UsbAutoConnect
 import io.github.gcbond.openhc.platform.log.Log
@@ -55,18 +56,14 @@ internal object BootStart {
 
     /** 开机时打开界面的 Intent：界面已经在了就带到前台（singleTop，经 onNewIntent）。 */
     fun launchIntent(context: Context): Intent =
-        Intent(context, MainActivity::class.java)
-            .setAction(BootStartPolicy.ACTION_BOOT_LAUNCH)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        InternalLaunch.intent(context, BootStartPolicy.ACTION_BOOT_LAUNCH)
 
     fun isBootLaunch(intent: Intent?): Boolean = intent != null &&
         BootStartPolicy.isBootLaunch(intent.action, intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0)
 
     /** 开机静默连接把界面带到前台用的 Intent：界面已经在了就带到前台（singleTop，经 onNewIntent），不开始任何连接。 */
     fun surfaceIntent(context: Context): Intent =
-        Intent(context, MainActivity::class.java)
-            .setAction(BootStartPolicy.ACTION_SHOW_PROJECTION)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        InternalLaunch.intent(context, BootStartPolicy.ACTION_SHOW_PROJECTION)
 
     /**
      * 「开机静默连接」这项功能放不放出来。还没在车上验证过，暂时收起：设置页不显示，以前打开过的也按关处理

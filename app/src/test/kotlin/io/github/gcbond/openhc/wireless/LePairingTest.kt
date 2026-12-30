@@ -164,5 +164,29 @@ class LePairingTest {
         assertEquals(LePairingStage.BONDING, reduce(LePairingStatus(), LePairingSignal.Bond(BondState.NONE, BondState.BONDING)).stage)
     }
 
+    @Test
+    fun onlyTheLeClientThatConnectedCountsAsTheBondTarget() {
+        val client = "02:66:77:88:99:AA"
+        assertTrue(isBondTarget(client, client), "同一地址")
+        assertTrue(isBondTarget(client, client.lowercase()), "忽略大小写")
+        assertTrue(isBondTarget(client.lowercase(), client.uppercase()), "两边大小写都不同也算同一台")
+        assertFalse(isBondTarget("02:66:77:88:99:AB", client), "别的设备配对成功不算本次完成")
+    }
+
+    @Test
+    fun aMissingOrMismatchedAddressIsNeverTheBondTarget() {
+        val client = "02:66:77:88:99:AA"
+        assertFalse(isBondTarget(null, client), "广播里读不到设备地址")
+        assertFalse(isBondTarget(client, null), "还没记录到本次 LE 连上来的手机")
+        assertFalse(isBondTarget(null, null))
+        assertFalse(isBondTarget("", client), "设备地址是空字符串")
+        assertFalse(isBondTarget(client, ""), "记录的客户端地址是空字符串")
+        assertFalse(isBondTarget("", ""), "两边都是空字符串")
+        assertFalse(isBondTarget(" $client", client), "地址前面带空格不算同一台")
+        assertFalse(isBondTarget(client, "$client "), "客户端地址后面带空格不算同一台")
+        assertFalse(isBondTarget(client, " $client"), "客户端地址前面带空格不算同一台")
+        assertFalse(isBondTarget("02:66:77:88:99:aa ", client), "大小写不同但带空格仍不算匹配")
+    }
+
     private fun reduce(status: LePairingStatus, signal: LePairingSignal) = LePairingReducer.reduce(status, signal)
 }

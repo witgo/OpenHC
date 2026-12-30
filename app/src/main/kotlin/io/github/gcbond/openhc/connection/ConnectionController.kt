@@ -187,11 +187,12 @@ class ConnectionController(context: Context) {
         beginAttempt()
     }
 
-    /** 首页「停止」：本次连接按顺序收尾，不再自动重连。 */
+    /** 首页「停止」：本次连接按顺序收尾，不再自动重连；同时解除拔线闸门、停掉轮询，下次点开始立即开始。 */
     fun stop() = post {
         connectionWanted = false
         // 手机还插着时用户点了停止：这次插入不再自动开始，拔下重插（或点开始）再说。
         stoppedWhilePlugged = phonePresent()
+        disarmGate()
         val current = attempt
         apply(ConnectionSignal.StopRequested)
         if (current == null) {
@@ -292,6 +293,7 @@ class ConnectionController(context: Context) {
         Log.w(TAG, "前台服务被系统结束，停止连接")
         wantsForeground = false
         connectionWanted = false
+        disarmGate()
         val current = attempt
         apply(ConnectionSignal.StopRequested)
         if (current != null) {
@@ -733,7 +735,8 @@ class ConnectionController(context: Context) {
                 else -> "手机已经拔下够久，可以直接再插"
             },
         )
-        if (replugPending) gate.arm(SystemClock.elapsedRealtime(), phonePresent())
+        // 只有还想要连接时才上闸；用户停止/服务被结束等不再连接的场合不保留闸门和轮询。
+        if (replugPending && keepConnecting) gate.arm(SystemClock.elapsedRealtime(), phonePresent())
         if (!keepConnecting) connectionWanted = false
         apply(ConnectionSignal.AttemptFinished(cause, replugPending, keepConnecting))
         if (!keepConnecting) {
@@ -746,15 +749,22 @@ class ConnectionController(context: Context) {
 
     // ---------------------------------------------------------------- 拔线重插
 
+    /** 解除闸门并停掉轮询定时器。 */
+    private fun disarmGate() {
+        gate.disarm()
+        gatePolling = false
+        handler.removeCallbacks(gatePoll)
+    }
+
     private fun gateOpen(): Boolean {
         val now = SystemClock.elapsedRealtime()
         if (gate.isArmed) gate.onPresence(phonePresent(), now)
         return gate.isOpen(now)
     }
 
-    /** 闸门关着时每半秒查一次手机在不在：用户没在连接时也查，好判断下一次插线是不是拔够了时间。 */
+    /** 闸门关着、并且确实还在等连接时每半秒查一次手机在不在；没有连接诉求时不轮询。 */
     private fun ensureGatePolling() {
-        if (gatePolling || !gate.isArmed) return
+        if (gatePolling || !gate.isArmed || !connectionWanted) return
         gatePolling = true
         handler.post(gatePoll)
     }
@@ -763,6 +773,10 @@ class ConnectionController(context: Context) {
         override fun run() {
             gatePolling = false
             if (!gate.isArmed) return
+            if (!connectionWanted) {
+                disarmGate()
+                return
+            }
             val now = SystemClock.elapsedRealtime()
             val present = phonePresent()
             gate.onPresence(present, now)

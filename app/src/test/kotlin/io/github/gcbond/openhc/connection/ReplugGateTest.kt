@@ -144,6 +144,30 @@ class ReplugGateTest {
     }
 
     @Test
+    fun disarmingTheGateAfterAStopLetsTheButtonStartImmediately() {
+        // 会话结束要求拔线重插：闸门关着，点开始得等拔线重插。
+        gate.arm(nowMillis = 0, phonePresent = true)
+        assertEquals(
+            StartDecision.WAIT_FOR_REPLUG,
+            StartPolicy.decide(StartTrigger.BUTTON, connectionWanted = false, gateOpen = gate.isOpen(500)),
+        )
+        // 用户点停止：控制器解除闸门并停掉轮询（phonePresent 仍为 true）。
+        gate.disarm()
+        assertFalse(gate.isArmed)
+        assertTrue(gate.isOpen(1_000), "解除后闸门直接打开")
+        assertEquals(
+            StartDecision.START,
+            StartPolicy.decide(StartTrigger.BUTTON, connectionWanted = false, gateOpen = gate.isOpen(1_000)),
+            "停止后马上再点开始，不再等拔线重插",
+        )
+        assertEquals(
+            StartDecision.START,
+            StartPolicy.decide(StartTrigger.USB_ATTACH, connectionWanted = false, gateOpen = gate.isOpen(1_000)),
+            "插线事件也不受旧的拔线要求影响",
+        )
+    }
+
+    @Test
     fun replugAfterLongEnoughAbsenceStartsAgain() {
         gate.arm(nowMillis = 0, phonePresent = true)
         // 调度每半秒查一次：看到手机离开够久，闸门打开，随即解除。

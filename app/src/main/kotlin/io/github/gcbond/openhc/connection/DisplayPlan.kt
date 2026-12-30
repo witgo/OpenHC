@@ -227,7 +227,7 @@ object DisplayPlan {
             ?.let { screen.copy(width = it.width, height = it.height) }
             ?: screen
         if (fullScreen) return usable
-        val height = (usable.height - navigationBarHeight).coerceAtLeast(1) and 1.inv()
+        val height = max(2, (usable.height - navigationBarHeight).coerceAtLeast(1) and 1.inv())
         return usable.copy(height = height)
     }
 

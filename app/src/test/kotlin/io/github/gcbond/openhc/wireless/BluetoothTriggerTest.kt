@@ -20,5 +20,14 @@ class BluetoothTriggerTest {
         assertTrue(BluetoothTrigger.listens(connectOnBluetooth = true, wiredOnly = false))
         assertFalse(BluetoothTrigger.listens(connectOnBluetooth = false, wiredOnly = false))
         assertFalse(BluetoothTrigger.listens(connectOnBluetooth = true, wiredOnly = true))
+        assertFalse(BluetoothTrigger.listens(connectOnBluetooth = false, wiredOnly = true), "两者都关也不听")
+    }
+
+    @Test
+    fun onlyTheExactPhoneMajorClassCounts() {
+        assertTrue(BluetoothTrigger.isPhone(BluetoothTrigger.MAJOR_PHONE))
+        assertFalse(BluetoothTrigger.isPhone(BluetoothTrigger.MAJOR_PHONE - 1), "手机大类前一个值")
+        assertFalse(BluetoothTrigger.isPhone(BluetoothTrigger.MAJOR_PHONE + 1), "手机大类后一个值")
+        assertFalse(BluetoothTrigger.isPhone(0), "未设置设备类")
     }
 }

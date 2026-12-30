@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.lang.ref.WeakReference
+import java.util.concurrent.Executors
 
 /**
  * 设置「补全手机蓝牙配对」的一次会话：从对话框打开到关上。规则见 LePairing.kt，GATT 和广播见 [LePairingPeripheral]。
@@ -51,6 +52,10 @@ internal class LePairingSession(context: Context) {
     private var peripheral: LePairingPeripheral? = null
     private var receiverRegistered = false
     private var entranceOpen = false
+
+    /** 本次经 LE 连上车机的手机地址：配对广播只认这台设备。 */
+    @Volatile
+    private var clientAddress: String? = null
 
     /** 结束时要改回去的原名称；没改过名为 null。 */
     private var original: String? = null
@@ -91,16 +96,24 @@ internal class LePairingSession(context: Context) {
                 openEntrance()
             }
             is LePairingRules.NamePlan.Rename -> {
-                if (!LePairingNames.save(app, plan.original)) return fail(LePairingFailure.NAME_NOT_SAVED)
-                original = plan.original
-                if (!LePairingNames.setName(adapter, LePairingRules.PAIRING_NAME)) {
-                    LePairingNames.forget(app)
-                    original = null
-                    return fail(LePairingFailure.RENAME_REFUSED)
+                // 原名称落盘放到后台线程，不在主线程同步刷盘。
+                LePairingNames.saveAsync(app, plan.original) { saved ->
+                    if (closed) return@saveAsync
+                    if (!saved) {
+                        fail(LePairingFailure.NAME_NOT_SAVED)
+                        return@saveAsync
+                    }
+                    original = plan.original
+                    if (!LePairingNames.setName(adapter, LePairingRules.PAIRING_NAME)) {
+                        LePairingNames.forget(app)
+                        original = null
+                        fail(LePairingFailure.RENAME_REFUSED)
+                        return@saveAsync
+                    }
+                    renamed = true
+                    Log.i(TAG, "车机蓝牙名称临时改成 ${LePairingRules.PAIRING_NAME}，等它生效")
+                    waitForName(adapter, SystemClock.uptimeMillis() + NAME_WAIT_MS)
                 }
-                renamed = true
-                Log.i(TAG, "车机蓝牙名称临时改成 ${LePairingRules.PAIRING_NAME}，等它生效")
-                waitForName(adapter, SystemClock.uptimeMillis() + NAME_WAIT_MS)
             }
         }
     }
@@ -166,8 +179,12 @@ internal class LePairingSession(context: Context) {
             signal(LePairingSignal.Failed(reason, failure.detail))
         }
 
-        override fun onClientConnection(address: String, connected: Boolean) = post {
-            Log.i(TAG, "${MacText.mask(address)} 经 LE ${if (connected) "连上了" else "断开了"}")
+        override fun onClientConnection(address: String, connected: Boolean) {
+            // 记录本次 LE 连上来的手机地址；配对状态广播只接受这台设备。
+            if (connected) clientAddress = address
+            post {
+                Log.i(TAG, "${MacText.mask(address)} 经 LE ${if (connected) "连上了" else "断开了"}")
+            }
         }
 
         override fun onEncryptedRead(address: String) = post {
@@ -196,6 +213,15 @@ internal class LePairingSession(context: Context) {
         val current = BondState.of(intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)) ?: return
         val previous = BondState.of(intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR))
         val device = IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        val address = try {
+            device?.address
+        } catch (e: RuntimeException) {
+            null
+        }
+        if (!isBondTarget(address, clientAddress)) {
+            Log.i(TAG, "配对状态：${device?.let { describe(it) } ?: "未知设备"} $previous → $current（不是本次 LE 连上的手机，忽略）")
+            return
+        }
         Log.i(TAG, "配对状态：${device?.let { describe(it) } ?: "未知设备"} $previous → $current")
         signal(LePairingSignal.Bond(previous, current))
     }
@@ -267,9 +293,14 @@ internal class LePairingSession(context: Context) {
                 // 已经注销过。
             }
         }
-        val name = original ?: return
+        val name = original
         original = null
+        // 不管原名称有没有拿到，都要清掉活动会话并尝试恢复上次留下的记录。
         if (LePairingNames.active === this) LePairingNames.active = null
+        if (name == null) {
+            LePairingNames.restoreIfNeeded(app, "补配对结束")
+            return
+        }
         // 本会话自己改的名：不看现在的名称，直接改回去。改名是异步的，刚改就取消时读到的还是原名称，
         // 按现在的名称判断会以为不用改，随后临时名称才生效，就留在车机上了；再发一次改回，系统按先后顺序处理。
         val adapter = adapter
@@ -280,9 +311,12 @@ internal class LePairingSession(context: Context) {
             return
         }
         // 沿用上次留下的、或这次没改回去（蓝牙关了等）：按记录和规则改，改不了就等蓝牙打开或下次启动。
-        // 记录万一被删了就补上，免得改不回去。
-        if (LePairingNames.saved(app) == null) LePairingNames.save(app, name)
-        LePairingNames.restoreIfNeeded(app, "补配对结束")
+        // 记录万一被删了就补上，免得改不回去（后台写入完成后再恢复）。
+        if (LePairingNames.saved(app) == null) {
+            LePairingNames.saveAsync(app, name) { LePairingNames.restoreIfNeeded(app, "补配对结束") }
+        } else {
+            LePairingNames.restoreIfNeeded(app, "补配对结束")
+        }
     }
 
     private fun onUiVisibilityChanged(visible: Boolean) {
@@ -337,11 +371,33 @@ internal object LePairingNames {
 
     private var waitingForBluetooth = false
 
+    private val writer = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OpenHC-LePairNames").apply { isDaemon = true }
+    }
+    private val main = Handler(Looper.getMainLooper())
+
     fun saved(context: Context): String? = prefs(context).getString(KEY_ORIGINAL, null)?.takeIf { it.isNotEmpty() }
 
-    /** 同步落盘：返回 false 时不能改名。要拿 commit 的结果，KTX 的 edit 不给，所以不用它。 */
+    /**
+     * 在后台线程把原名称同步落盘（commit），结果回到主线程；返回 false 时不能改名。
+     * 不在调用线程刷盘，避免界面线程阻塞。
+     */
     @SuppressLint("UseKtx")
-    fun save(context: Context, name: String): Boolean = prefs(context).edit().putString(KEY_ORIGINAL, name).commit()
+    fun saveAsync(context: Context, name: String, onSaved: (Boolean) -> Unit) {
+        val appContext = context.applicationContext ?: context
+        try {
+            writer.execute {
+                val ok = try {
+                    prefs(appContext).edit().putString(KEY_ORIGINAL, name).commit()
+                } catch (e: RuntimeException) {
+                    false
+                }
+                main.post { onSaved(ok) }
+            }
+        } catch (e: RuntimeException) {
+            main.post { onSaved(false) }
+        }
+    }
 
     fun forget(context: Context) = prefs(context).edit { remove(KEY_ORIGINAL) }
 

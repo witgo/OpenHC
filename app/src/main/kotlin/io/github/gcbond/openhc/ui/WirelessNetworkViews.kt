@@ -80,7 +80,7 @@ internal fun wirelessNetworkText(state: WirelessUiState): String {
 @Composable
 internal fun WifiRestoreCard(modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val wireless = remember(context) { (context.applicationContext as? OpenHcApp)?.wireless } ?: return
+    val wireless = remember(context) { (context.applicationContext as? OpenHcApp)?.wirelessIfCreated } ?: return
     val needed by wireless.wifiRestore.needsUser.collectAsState()
     if (!needed) return
     CardBox(modifier.fillMaxWidth(), color = Palette.WarnBackground, border = Palette.WarnBorder) {

@@ -8,12 +8,19 @@ import io.github.gcbond.openhc.mirror.MirrorHost
 import kotlinx.coroutines.flow.map
 import io.github.gcbond.openhc.startup.BootStart
 import io.github.gcbond.openhc.startup.ProjectionSurfacer
+import io.github.gcbond.openhc.wireless.BluetoothConnectionReceiver
+import io.github.gcbond.openhc.wireless.BluetoothTrigger
 import io.github.gcbond.openhc.wireless.LePairingNames
+import io.github.gcbond.openhc.wireless.WirelessStateHolder
 import io.github.gcbond.openhc.wifi.CarHotspotAuto
 import io.github.gcbond.openhc.wifi.ScanPause
 import io.github.gcbond.openhc.wifi.createCarHotspotAuto
 import io.github.gcbond.openhc.wifi.createScanPause
 import io.github.gcbond.openhc.wireless.WirelessController
+import io.github.gcbond.openhc.settings.WirelessPreferences
+import kotlinx.coroutines.flow.StateFlow
+import io.github.gcbond.openhc.wireless.WirelessUiState
+import io.github.gcbond.openhc.platform.media.VideoDecoder
 
 class OpenHcApp : Application() {
 
@@ -27,6 +34,12 @@ class OpenHcApp : Application() {
         if (wireless) wirelessMirror?.restore() else wiredMirror.restore()
     }
 
+    /** 无线状态流：无线控制器没创建时也能给界面提供空闲状态。 */
+    private val wirelessStateHolder = WirelessStateHolder()
+    val wirelessState: StateFlow<WirelessUiState> get() = wirelessStateHolder.state
+    val wirelessDecoder: StateFlow<VideoDecoder?> get() = wirelessStateHolder.decoder
+    val wirelessTouchResets: StateFlow<Int> get() = wirelessStateHolder.touchResets
+
     private val wirelessLazy = lazy {
         WirelessController(
             this,
@@ -38,6 +51,7 @@ class OpenHcApp : Application() {
             stopWiredWaiting = { connection.stop() },
             resumeWiredWaiting = { connection.start() },
             phoneOnCable = { BootStart.phonePlugged(this) },
+            stateHolder = wirelessStateHolder,
         ).also { controller ->
             wirelessMirror = MirrorHost(
                 this, controller.state.map { it.projection }, controller.decoder, controller.touchResets,
@@ -52,6 +66,21 @@ class OpenHcApp : Application() {
 
     /** 无线调度已经建了才返回它：只想看一眼状态时不为此去建。 */
     internal val wirelessIfCreated: WirelessController? get() = if (wirelessLazy.isInitialized()) wireless else null
+
+    /**
+     * 界面回到前台：无线控制器已经建了就照常看要不要自动拨号；
+     * 还没建时只有确实可能自动回连（开着自动连接手机、没开只用数据线、有连成功过的手机）才为它创建。
+     */
+    internal fun onAppForeground() {
+        wirelessIfCreated?.let {
+            it.onAppForeground()
+            return
+        }
+        val prefs = WirelessPreferences(this)
+        if (BluetoothTrigger.listens(prefs.connectOnBluetooth, prefs.wiredOnly) && prefs.lastPhone != null) {
+            wireless.onAppForeground()
+        }
+    }
 
     /** 「连接时暂停车机 WiFi 扫描」（可选，默认关）。 */
     internal val scanPause: ScanPause by lazy { createScanPause(this) }
@@ -76,9 +105,15 @@ class OpenHcApp : Application() {
             connection::sendInput, connection::sendMirror, connection::stop,
         )
         connection.addHostListener {
-            wireless.onWiredChanged()
+            wirelessIfCreated?.onWiredChanged()
             surfacer.onStateChanged()
         }
+        // 清单里的蓝牙连上入口默认停用；启动时按设置对齐一次，不创建无线控制器。
+        val wirelessPrefs = WirelessPreferences(this)
+        BluetoothConnectionReceiver.sync(
+            this,
+            BluetoothTrigger.listens(wirelessPrefs.connectOnBluetooth, wirelessPrefs.wiredOnly),
+        )
         // 「补全手机蓝牙配对」上次没改回去的车机蓝牙名称（进程中途没了）：现在改回去，蓝牙关着就等它打开。
         LePairingNames.restoreIfNeeded(this, "应用启动")
         // 上次暂停了车机 WiFi 扫描、没来得及恢复（进程中途没了）：现在恢复。

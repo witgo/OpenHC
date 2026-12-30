@@ -96,10 +96,9 @@ class MainActivity : ComponentActivity() {
     private var pendingStart: StartKind? = null
 
     private val controller: ConnectionController get() = (application as OpenHcApp).connection
-    private val wireless: WirelessController get() = (application as OpenHcApp).wireless
 
     /** 无线连接开始前申请权限；结果回调要在 onCreate 之前注册，所以在构造时创建。 */
-    private val wirelessStart = WirelessStartFlow(this) { wireless }
+    private val wirelessStart = WirelessStartFlow(this) { (application as OpenHcApp).wireless }
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { askNextPermission() }
@@ -158,7 +157,8 @@ class MainActivity : ComponentActivity() {
         Log.i(TAG, "车机昼夜：${if (night) "黑夜" else "白天"}（uiMode=$uiMode，主题设置 ${settings.themeMode}，界面${if (dark) "深色" else "浅色"}）")
         applyDark(dark, window)
         controller.sendDayNight(night)
-        wireless.sendDayNight(night)
+        // 无线控制器没建时不去建它：只有正在用/曾用无线时才需要同步昼夜。
+        (application as? OpenHcApp)?.wirelessIfCreated?.sendDayNight(night)
     }
 
     /**
@@ -224,7 +224,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             OpenHcTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = Palette.Background) {
-                    AppRoot(controller, settings, identity, actions, wireless, wirelessStart)
+                    AppRoot(controller, settings, identity, actions, application as OpenHcApp, wirelessStart)
                 }
             }
         }
@@ -238,7 +238,7 @@ class MainActivity : ComponentActivity() {
         ContextCompat.registerReceiver(this, usbAttached, IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED), ContextCompat.RECEIVER_NOT_EXPORTED)
         // 回到前台时手机插着：当作刚插上。还没同意过 VPN 授权时不自动弹授权框（拒绝后回到前台会一直弹），等用户点首页的按钮。
         controller.startIfPlugged { if (VpnConsent.isGranted(this)) requestStart(StartKind.PLUGGED) }
-        wireless.onAppForeground()
+        (application as? OpenHcApp)?.onAppForeground()
     }
 
     override fun onStop() {
@@ -274,6 +274,10 @@ class MainActivity : ComponentActivity() {
 
     private fun handleLaunch(intent: Intent?) {
         if (BootStart.isBootLaunch(intent)) {
+            if (!InternalLaunch.isTrusted(intent)) {
+                Log.w(TAG, "忽略不可信的开机拉起动作")
+                return
+            }
             if (BootStart.waitForCable(this)) {
                 Log.i(TAG, "开机自动打开：开始等插线")
                 requestStart(StartKind.BOOT)
@@ -281,6 +285,10 @@ class MainActivity : ComponentActivity() {
                 Log.i(TAG, "开机自动打开：不等插线（插线时由系统拉起本应用再开始有线），无线自动连手机")
             }
         } else if (intent?.action == BootStartPolicy.ACTION_SHOW_PROJECTION) {
+            if (!InternalLaunch.isTrusted(intent)) {
+                Log.w(TAG, "忽略不可信的带到前台动作")
+                return
+            }
             Log.i(TAG, "开机静默连接：手机连上了，界面带到前台")
         } else {
             handleUsbAttach(intent)
@@ -291,21 +299,38 @@ class MainActivity : ComponentActivity() {
         if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
         // 任务最初是插线拉起的话，从「最近任务」重开时系统会把那次的 Intent 再给一遍，那不是插线。
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
-        // 被「设备接入」拉起，说明用户在系统框里同意过用本应用打开手机：之后有线会话先等系统自动授权。
-        settings.usbAttachAccepted = true
+        // 不信任外部可伪造的 Intent 标志：以系统 USB 设备列表为准，确实插着手机才继续。
+        val usb = getSystemService(Context.USB_SERVICE) as? UsbManager
+        val attached = try {
+            usb?.deviceList?.values?.firstOrNull { UsbDescriber.phoneMode(it) != PhoneUsbMode.NOT_A_PHONE }
+        } catch (e: RuntimeException) {
+            null
+        }
+        if (usb == null || attached == null) {
+            Log.w(TAG, "收到设备接入动作，但系统里没有插着的手机，忽略")
+            return
+        }
+        // 只有系统确实授权了这台已插入的手机，才认为是用户同意「用本应用打开」过：之后有线会话先等系统自动授权。
+        val permitted = try {
+            usb.hasPermission(attached)
+        } catch (e: RuntimeException) {
+            false
+        }
+        if (permitted) settings.usbAttachAccepted = true
         Log.i(TAG, "插线拉起")
         // 真插线（闸门开着）按插线优先办；重新枚举照旧交给调度忽略。
         controller.checkPlug { real -> requestStart(if (real) StartKind.PLUGGED else StartKind.USB_ATTACHED) }
     }
 
     private fun requestStart(kind: StartKind) {
+        val wireless = (application as? OpenHcApp)?.wirelessIfCreated
         if (kind == StartKind.PLUGGED) {
             // 插线优先，但手机已经连着无线（正在连、投屏中）时不管插线：多半是在充电。
-            if (wireless.phoneOnWireless) {
+            if (wireless?.phoneOnWireless == true) {
                 Log.i(TAG, "手机已经连着无线，插线不开始有线")
                 return
             }
-        } else if (wireless.blocksWired) {
+        } else if (wireless?.blocksWired == true) {
             // 两种连接同时只能有一种：用户点开始时给出原因。
             Log.i(TAG, "无线连接正在进行，不开始有线连接（$kind）")
             if (kind == StartKind.START) controller.reportBlocked(Notice.StartFailed(getString(R.string.wireless_notice_wireless_active)))
@@ -356,7 +381,7 @@ class MainActivity : ComponentActivity() {
 
     private fun dispatch(kind: StartKind) {
         // 无线还在等手机的话先让出：真插线时扫码等待、车机在拨也让；点开始、开机等插线时只让自动进入的等回连。
-        wireless.yieldToWired(plugged = kind == StartKind.PLUGGED)
+        (application as? OpenHcApp)?.wirelessIfCreated?.yieldToWired(plugged = kind == StartKind.PLUGGED)
         when (kind) {
             StartKind.START, StartKind.BOOT -> controller.start()
             StartKind.USB_ATTACHED, StartKind.PLUGGED -> controller.onUsbAttached()
@@ -376,15 +401,15 @@ private fun AppRoot(
     settings: AppSettings,
     identity: IdentityLoader.Result,
     actions: HomeActions,
-    wireless: WirelessController,
+    host: OpenHcApp,
     wirelessStart: WirelessStartFlow,
 ) {
     val state by controller.state.collectAsState()
     val decoder by controller.decoder.collectAsState()
     val touchResets by controller.touchResets.collectAsState()
-    val wState by wireless.state.collectAsState()
-    val wDecoder by wireless.decoder.collectAsState()
-    val wTouchResets by wireless.touchResets.collectAsState()
+    val wState by host.wirelessState.collectAsState()
+    val wDecoder by host.wirelessDecoder.collectAsState()
+    val wTouchResets by host.wirelessTouchResets.collectAsState()
     val wirelessProjecting = wState.phase == WirelessPhase.PROJECTING
     val wirelessWindow = wState.projection.mirror != null
     val wiredWindow = state.mirror != null
@@ -395,7 +420,6 @@ private fun AppRoot(
     var autoShownAttempt by remember { mutableIntStateOf(0) }
     var autoShownWireless by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
-    val host = context.applicationContext as OpenHcApp
     val showingWindow = if (projectionWireless) wirelessWindow else wiredWindow
     // 进设置页时「下次连接才生效」各项的值；回首页时对比，正在进行的连接用不上的改动弹框提醒。
     var settingsOnEntry by remember { mutableStateOf<Map<PendingSetting, String>?>(null) }
@@ -410,7 +434,7 @@ private fun AppRoot(
     val night = isSystemNight(LocalConfiguration.current.uiMode)
     LaunchedEffect(state.phase, wState.phase) {
         if (state.phase == Phase.PROJECTING) controller.sendDayNight(night)
-        if (wState.phase == WirelessPhase.PROJECTING) wireless.sendDayNight(night)
+        if (wState.phase == WirelessPhase.PROJECTING) host.wirelessIfCreated?.sendDayNight(night)
     }
     LaunchedEffect(state.phase, state.attempt, wState.phase, wState.attempt) {
         when {
@@ -444,7 +468,7 @@ private fun AppRoot(
             )
             reminderWhileProjecting = state.phase == Phase.PROJECTING || wirelessProjecting
         }
-        wireless.onSettingsClosed()
+        host.wirelessIfCreated?.onSettingsClosed()
         screen = Screen.HOME
     }
     // 返回键：设置页、投屏页都回首页；投屏时连接保持，可以再回到投屏画面。
@@ -460,7 +484,7 @@ private fun AppRoot(
             actions = actions,
             wirelessActions = WirelessActions(
                 onStart = wirelessStart::start,
-                onStop = wireless::stop,
+                onStop = { host.wireless.stop() },
                 onShowProjection = {
                     if (wirelessWindow) host.restoreMirror(true) else if (wirelessProjecting) {
                         projectionWireless = true
@@ -470,7 +494,7 @@ private fun AppRoot(
                 onOpenSettings = openSettings,
                 onOpenAppSettings = wirelessStart::openAppSettings,
                 onEnableBluetooth = wirelessStart::requestEnableBluetooth,
-                onResetTrustStore = wireless::resetTrustStoreAndStart,
+                onResetTrustStore = { host.wireless.resetTrustStoreAndStart() },
             ),
             onShowProjection = {
                 if (wiredWindow) host.restoreMirror(false) else if (state.phase == Phase.PROJECTING) {
@@ -489,7 +513,7 @@ private fun AppRoot(
         Screen.PROJECTION -> if (showingWindow) {
             LaunchedEffect(Unit) { screen = Screen.HOME }
         } else if (projectionWireless) {
-            ProjectionScreen(wState.projection, wDecoder, wTouchResets, onInput = wireless::sendInput)
+            ProjectionScreen(wState.projection, wDecoder, wTouchResets, onInput = { host.wireless.sendInput(it) })
         } else {
             ProjectionScreen(state, decoder, touchResets, onInput = controller::sendInput)
         }

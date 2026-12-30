@@ -154,7 +154,7 @@
         -->
         <receiver
             android:name=".wireless.BluetoothConnectionReceiver"
-            android:enabled="true"
+            android:enabled="false"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />

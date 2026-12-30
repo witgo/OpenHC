@@ -90,6 +90,11 @@ object LePairingRules {
     }
 }
 
+/** 配对广播是不是本次补配对里连上来的那台 LE 设备；别的设备配对成功不能算本次完成。 */
+fun isBondTarget(deviceAddress: String?, clientAddress: String?): Boolean =
+    !deviceAddress.isNullOrEmpty() && !clientAddress.isNullOrEmpty() &&
+        deviceAddress.equals(clientAddress, ignoreCase = true)
+
 /** 系统的配对状态（与 BluetoothDevice.BOND_NONE / BOND_BONDING / BOND_BONDED 对应）。 */
 enum class BondState {
     NONE,
