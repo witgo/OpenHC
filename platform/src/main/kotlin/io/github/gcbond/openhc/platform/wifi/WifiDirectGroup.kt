@@ -346,7 +346,14 @@ class WifiDirectGroupOwner(
                     "（组${if (group == null) "没出现" else "缺网卡、地址或频率"}），拆掉换下一个",
             )
             stage = Stage.CREATING
-            removeGroup { next() }
+            var advanced = false
+            val advance = Runnable {
+                if (advanced || stopped) return@Runnable
+                advanced = true
+                next()
+            }
+            handler.postDelayed(advance, REMOVE_WAIT_MS)
+            removeGroup { handler.post(advance) }
         }
     }
 
@@ -434,9 +441,25 @@ class WifiDirectGroupOwner(
         val afterRemove = Runnable {
             if (removed) return@Runnable
             removed = true
-            if (pinned) unpin(m, ch) { handler.post(finish) } else finish.run()
+            if (pinned) {
+                unpin(m, ch) { handler.post(finish) }
+                handler.postDelayed(finish, UNPIN_WAIT_MS)
+            } else {
+                finish.run()
+            }
         }
-        handler.postDelayed(finish, if (pinned) UNPIN_WAIT_MS else REMOVE_WAIT_MS)
+        // 超时兜底：removeGroup 不回调时也要推进到卸载信道/收尾，不能把 pinned 信道留在固定频点上。
+        handler.postDelayed({
+            if (!removed) {
+                removed = true
+                if (pinned) {
+                    unpin(m, ch) { handler.post(finish) }
+                    handler.postDelayed(finish, UNPIN_WAIT_MS)
+                } else {
+                    finish.run()
+                }
+            }
+        }, REMOVE_WAIT_MS)
         try {
             m.removeGroup(
                 ch,
@@ -451,7 +474,7 @@ class WifiDirectGroupOwner(
                 },
             )
         } catch (e: RuntimeException) {
-            afterRemove.run()
+            handler.post(afterRemove)
         }
     }
 

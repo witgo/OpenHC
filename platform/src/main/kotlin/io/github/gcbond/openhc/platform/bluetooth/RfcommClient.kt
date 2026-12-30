@@ -8,7 +8,6 @@ import android.os.SystemClock
 import java.io.Closeable
 import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.LinkedBlockingQueue
 
 /**
  * 经典蓝牙 RFCOMM 客户端：主动连手机的 RFCOMM 服务（不加密、不要求认证），用于车机主动回连，和 [RfcommServer] 相对。
@@ -62,7 +61,10 @@ class RfcommClient(
     private var connecting: BluetoothSocket? = null
     private var closed = false
 
-    private val writes = LinkedBlockingQueue<Any>()
+    private val writes = RfcommWriteQueue(WRITE_QUEUE_CAPACITY)
+
+    @Volatile
+    private var writer: Thread? = null
 
     @Volatile
     private var lastWriteAt = 0L
@@ -76,10 +78,13 @@ class RfcommClient(
         daemon(threadName) { run() }
     }
 
-    /** 把 [bytes] 按顺序写到连接上；已关闭时丢掉，还没连上时排队等连上再写。 */
+    /** 把 [bytes] 按顺序写到连接上；已关闭时丢掉，还没连上时排队等连上再写。写队列有界，满了丢弃并说明。 */
     override fun write(bytes: ByteArray) {
         if (isClosed()) return
-        writes.add(bytes)
+        val accepted = writes.offer(bytes)
+        if (!accepted && !writes.isClosed) {
+            note("写队列已满（容量 $WRITE_QUEUE_CAPACITY），丢弃 ${bytes.size} 字节")
+        }
     }
 
     /** 客户端没有监听，什么都不做。 */
@@ -89,17 +94,20 @@ class RfcommClient(
     override fun closeConnection() = close()
 
     fun close() {
+        var markerQueued = true
         val (client, pending) = synchronized(lock) {
             if (closed) return
             closed = true
-            socket to connecting
+            val c = socket
+            markerQueued = writes.close()
+            c to connecting
         }
+        if (!markerQueued) writer?.interrupt()
         if (client == null) {
             // 还在连：关掉它，connect 会抛异常退出（关闭后不再上报失败）。
             pending?.let { closeQuietly(it) }
             return
         }
-        writes.add(CLOSE)
         daemon("$threadName-close") {
             sleepQuietly(FLUSH_LIMIT_MS)
             closeQuietly(client)
@@ -147,7 +155,7 @@ class RfcommClient(
             !closed
         }
         if (!keep) return closeQuietly(client)
-        daemon("$threadName-write") { writeLoop(client) }
+        writer = daemon("$threadName-write") { writeLoop(client) }
         if (!isClosed()) events.onConnected()
         readLoop(client)
     }
@@ -155,16 +163,37 @@ class RfcommClient(
     /** 按 [channel] 直连用的 socket；没给通道号或拿不到系统接口时返回 null（改按 SDP）。 */
     private fun openByChannel(device: BluetoothDevice): BluetoothSocket? {
         val ch = channel ?: return null
-        return try {
-            val method = BluetoothDevice::class.java.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
-            (method.invoke(device, ch) as BluetoothSocket).also { note("按通道号 $ch 直连") }
+        val method = try {
+            BluetoothDevice::class.java.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
         } catch (e: ReflectiveOperationException) {
             note("按通道号直连的系统接口用不了（${describe(e)}），改按 SDP 查 $uuid")
-            null
+            return null
         } catch (e: SecurityException) {
             note("按通道号直连被系统拦了（${describe(e)}），改按 SDP 查 $uuid")
-            null
+            return null
+        } catch (e: RuntimeException) {
+            note("按通道号直连的系统接口用不了（${describe(e)}），改按 SDP 查 $uuid")
+            return null
         }
+        val result = try {
+            method.invoke(device, ch)
+        } catch (e: ReflectiveOperationException) {
+            note("按通道号直连失败（${describe(e)}），改按 SDP 查 $uuid")
+            return null
+        } catch (e: SecurityException) {
+            note("按通道号直连被系统拦了（${describe(e)}），改按 SDP 查 $uuid")
+            return null
+        } catch (e: RuntimeException) {
+            note("按通道号直连失败（${describe(e)}），改按 SDP 查 $uuid")
+            return null
+        }
+        val socket = result as? BluetoothSocket
+        if (socket == null) {
+            note("按通道号直连没有返回可用的 BluetoothSocket，改按 SDP 查 $uuid")
+            return null
+        }
+        note("按通道号 $ch 直连")
+        return socket
     }
 
     private fun readLoop(client: BluetoothSocket) {
@@ -190,7 +219,7 @@ class RfcommClient(
             val output = client.outputStream
             while (true) {
                 val item = writes.take()
-                if (item === CLOSE) break
+                if (item === RfcommWriteQueue.CLOSE) break
                 output.write(item as ByteArray)
                 output.flush()
                 lastWriteAt = SystemClock.elapsedRealtime()
@@ -216,16 +245,17 @@ class RfcommClient(
     private fun isClosed() = synchronized(lock) { closed }
 
     private companion object {
-        val CLOSE = Any()
+        const val WRITE_QUEUE_CAPACITY = 256
         const val FLUSH_LIMIT_MS = 1_500L
         const val LINGER_MS = 200L
         const val READ_BUFFER_BYTES = 4096
         const val PEER_CLOSED_TEXT = "read return: -1"
 
-        fun daemon(name: String, body: () -> Unit) {
+        fun daemon(name: String, body: () -> Unit): Thread {
             val t = Thread(body, name)
             t.isDaemon = true
             t.start()
+            return t
         }
 
         fun sleepQuietly(millis: Long) {

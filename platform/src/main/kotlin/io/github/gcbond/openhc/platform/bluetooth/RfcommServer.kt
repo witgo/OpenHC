@@ -8,7 +8,6 @@ import android.os.SystemClock
 import java.io.Closeable
 import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.LinkedBlockingQueue
 
 /**
  * 经典蓝牙 RFCOMM 服务端：不加密、不要求认证，带服务记录（SDP 里登记 [uuid]；服务名 [serviceName] 随意，手机不看），
@@ -37,8 +36,11 @@ class RfcommServer(
     private var listenerClosed = false
     private var connectionClosed = false
 
-    /** 待写的数据（ByteArray）和关闭标记 [CLOSE]，写线程按顺序处理。 */
-    private val writes = LinkedBlockingQueue<Any>()
+    /** 待写的数据（ByteArray）和关闭标记 [RfcommWriteQueue.CLOSE]，有界队列，写线程按顺序处理。 */
+    private val writes = RfcommWriteQueue(WRITE_QUEUE_CAPACITY)
+
+    @Volatile
+    private var writer: Thread? = null
 
     @Volatile
     private var lastWriteAt = 0L
@@ -53,7 +55,10 @@ class RfcommServer(
 
     override fun write(bytes: ByteArray) {
         if (isConnectionClosed()) return
-        writes.add(bytes)
+        val accepted = writes.offer(bytes)
+        if (!accepted && !writes.isClosed) {
+            events.onConnectionError("写队列已满（容量 $WRITE_QUEUE_CAPACITY），丢弃 ${bytes.size} 字节")
+        }
     }
 
     override fun closeListener() {
@@ -67,12 +72,14 @@ class RfcommServer(
     }
 
     override fun closeConnection() {
+        var markerQueued = true
         val client = synchronized(lock) {
             if (connectionClosed) return
             connectionClosed = true
+            markerQueued = writes.close()
             socket
         } ?: return // 还没接受连接：之后接受到的直接关掉。
-        writes.add(CLOSE)
+        if (!markerQueued) writer?.interrupt()
         // 对端不收、写被卡住时兜底：到时间直接关，卡住的写随之出错。
         daemon("$threadName-close") {
             sleepQuietly(FLUSH_LIMIT_MS)
@@ -118,7 +125,7 @@ class RfcommServer(
         } catch (e: RuntimeException) {
             null
         } ?: ""
-        daemon("$threadName-write") { writeLoop(client) }
+        writer = daemon("$threadName-write") { writeLoop(client) }
         if (!isConnectionClosed()) events.onAccepted(address)
         readLoop(client)
     }
@@ -149,7 +156,7 @@ class RfcommServer(
             val output = client.outputStream
             while (true) {
                 val item = writes.take()
-                if (item === CLOSE) break
+                if (item === RfcommWriteQueue.CLOSE) break
                 output.write(item as ByteArray)
                 output.flush()
                 lastWriteAt = SystemClock.elapsedRealtime()
@@ -176,8 +183,8 @@ class RfcommServer(
     private fun isConnectionClosed() = synchronized(lock) { connectionClosed }
 
     private companion object {
-        /** 关闭标记。 */
-        val CLOSE = Any()
+        /** 待写队列容量；满了丢弃并报连接错误，避免无界堆积。 */
+        const val WRITE_QUEUE_CAPACITY = 256
 
         /** 关连接时等排着的写发完的上限。 */
         const val FLUSH_LIMIT_MS = 1_500L
@@ -190,10 +197,11 @@ class RfcommServer(
 
         const val PEER_CLOSED_TEXT = "read return: -1"
 
-        fun daemon(name: String, body: () -> Unit) {
+        fun daemon(name: String, body: () -> Unit): Thread {
             val t = Thread(body, name)
             t.isDaemon = true
             t.start()
+            return t
         }
 
         fun sleepQuietly(millis: Long) {
