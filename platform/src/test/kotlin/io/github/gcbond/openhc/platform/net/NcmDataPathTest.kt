@@ -5,6 +5,7 @@ import io.github.gcbond.openhc.platform.net.TestFrames.PHONE_IP
 import io.github.gcbond.openhc.platform.net.TestFrames.PHONE_MAC
 import org.junit.After
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.test.assertContentEquals
@@ -56,7 +57,11 @@ class NcmDataPathTest {
         @Volatile
         var closedByPeer = false
 
+        @Volatile
+        var readThread: Thread? = null
+
         override fun read(buffer: ByteArray, offset: Int, maxLength: Int): Int {
+            readThread = Thread.currentThread()
             while (!woken) {
                 if (closedByPeer) return -1
                 val packet = toRead.poll(10, TimeUnit.MILLISECONDS) ?: continue
@@ -70,6 +75,34 @@ class NcmDataPathTest {
             written.add(buffer.copyOfRange(offset, offset + length))
             return true
         }
+
+        override fun wakeup() {
+            woken = true
+        }
+    }
+
+    /**
+     * 假的 TUN：read 阻塞到测试显式释放，且忽略 wakeup，用来模拟搬运线程没能按时退出。
+     * 阻塞上限 5 秒，避免测试失败时把守护线程永久挂住。
+     */
+    private class BlockingTunnel : PacketTunnel {
+        val readEntered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+
+        @Volatile
+        var woken = false
+
+        @Volatile
+        var readThread: Thread? = null
+
+        override fun read(buffer: ByteArray, offset: Int, maxLength: Int): Int {
+            readThread = Thread.currentThread()
+            readEntered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            return -1
+        }
+
+        override fun write(buffer: ByteArray, offset: Int, length: Int): Boolean = true
 
         override fun wakeup() {
             woken = true
@@ -236,16 +269,64 @@ class NcmDataPathTest {
         val selfStopping = object : NcmDataPath.Listener {
             lateinit var target: NcmDataPath
             val stopped = LinkedBlockingQueue<Boolean>()
+
+            @Volatile
+            var transportThread: Thread? = null
+
             override fun onLinkDown(reason: NcmDataPath.LinkDown) {
+                transportThread = Thread.currentThread()
                 stopped.add(target.stop())
             }
         }
         path = NcmDataPath(port, tunnel, EthernetEndpoint(CAR_IP), selfStopping, timing)
         selfStopping.target = path
         path.start()
+        waitUntil { port.receiving > 0 && tunnel.readThread != null }
+        val txThread = tunnel.readThread!!
         port.broken = true
-        // 在搬运线程上调 stop：不等自己，只等另一个线程。
-        assertTrue(selfStopping.stopped.next())
+        // 在搬运线程自身调 stop：不能把自己当作已退出（无法等自己），按新契约返回 false。
+        assertFalse(selfStopping.stopped.next(), "搬运线程自身调 stop 不能当作线程已退出")
+        val rxThread = selfStopping.transportThread!!
+        assertTrue(rxThread.name == "OpenHC-NcmRx", "onLinkDown 应在收线程上调用")
+        // 随后由测试线程停止：等两个线程退出后才返回 true。
+        assertTrue(path.stop(), "两个搬运线程都退出后 stop 返回 true")
+        assertFalse(path.isRunning)
+        assertFalse(rxThread.isAlive, "收线程已退出")
+        assertFalse(txThread.isAlive, "发线程已退出")
+        val receivesAfterStop = port.receiving
+        port.incoming.add(ntbOf(TestFrames.arpRequest(PHONE_MAC, PHONE_IP, CAR_IP)))
+        Thread.sleep(100)
+        assertEquals(receivesAfterStop, port.receiving, "停止后不再碰 USB")
+        assertTrue(port.sent.isEmpty())
+    }
+
+    @Test
+    fun stopReturnsFalseWhenTransportThreadExitsTooLate() {
+        val blockingTunnel = BlockingTunnel()
+        val shortTiming = NcmDataPath.Timing(
+            receiveTimeoutMs = 20,
+            sendTimeoutMs = 100,
+            errorBackoffMs = 1,
+            maxConsecutiveErrors = 5,
+            joinTimeoutMs = 100,
+        )
+        path = NcmDataPath(port, blockingTunnel, EthernetEndpoint(CAR_IP), events, shortTiming)
+        path.start()
+        assertTrue(blockingTunnel.readEntered.await(2, TimeUnit.SECONDS), "发线程应阻塞在 tunnel.read")
+        val txThread = blockingTunnel.readThread!!
+        val startedAt = System.nanoTime()
+        val stopped = path.stop()
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+        assertFalse(stopped, "搬运线程超过 joinTimeoutMs 仍未退出时 stop 必须返回 false")
+        assertTrue(elapsedMs >= shortTiming.joinTimeoutMs - 25, "stop 应等到 joinTimeoutMs 超时，实际 $elapsedMs ms")
+        assertFalse(path.isRunning, "stop 已置 running=false")
+        assertTrue(txThread.isAlive, "超时时发线程仍在阻塞")
+        assertTrue(blockingTunnel.woken, "stop 应先唤醒 TUN 读")
+        // 释放阻塞，等线程真正退出后再调 stop，应返回 true。
+        blockingTunnel.release.countDown()
+        txThread.join(2000)
+        assertFalse(txThread.isAlive, "释放后发线程退出")
+        assertTrue(path.stop(), "线程都已退出后再次 stop 返回 true")
     }
 
     @Test

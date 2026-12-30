@@ -392,12 +392,18 @@ class WiredSession(
         handler?.removeCallbacksAndMessages(null)
         unregisterReceiver()
         // 顺序要紧：先等搬运线程退出，再关 USB 连接和 TUN，最后解除 VPN 服务绑定。
-        dataPath?.let { if (!it.stop()) log("搬运线程没有按时退出") }
+        // 搬运线程没按时退出（或在搬运线程自身触发停止）时不能并发关闭仍被使用的资源，改为延后由系统回收，避免崩溃。
+        val path = dataPath
+        val stopped = path?.stop() ?: true
         dataPath = null
-        usbLink?.close()
-        usbLink = null
-        vpnTunnel?.close()
-        vpnTunnel = null
+        if (stopped) {
+            usbLink?.close()
+            usbLink = null
+            vpnTunnel?.close()
+            vpnTunnel = null
+        } else {
+            log("搬运线程没有按时退出，暂不关闭 USB/TUN 以免并发关闭")
+        }
         ACTIVE.compareAndSet(this, null)
         log("会话结束：$reason${detail?.let { "（$it）" } ?: ""}")
         setState(WiredState.Ended(reason, replugRequired = carInfoSent, detail = detail))

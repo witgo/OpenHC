@@ -24,11 +24,6 @@ internal class TunInterface(private val descriptor: ParcelFileDescriptor) : Pack
     private val wakeWrite: FileDescriptor
     private val lock = Any()
 
-    @Volatile
-    private var woken = false
-    private var wakeSignalled = false
-    private var closed = false
-
     init {
         val pipe = try {
             Os.pipe()
@@ -39,20 +34,28 @@ internal class TunInterface(private val descriptor: ParcelFileDescriptor) : Pack
         wakeWrite = pipe[1]
     }
 
+    private val tunPoll = StructPollfd().apply {
+        fd = fd
+        events = OsConstants.POLLIN.toShort()
+    }
+    private val wakePoll = StructPollfd().apply {
+        fd = wakeRead
+        events = OsConstants.POLLIN.toShort()
+    }
+    private val pollFds = arrayOf(tunPoll, wakePoll)
+
+    @Volatile
+    private var woken = false
+    private var wakeSignalled = false
+    private var closed = false
+
     override fun read(buffer: ByteArray, offset: Int, maxLength: Int): Int {
-        val tunPoll = StructPollfd().apply {
-            fd = this@TunInterface.fd
-            events = OsConstants.POLLIN.toShort()
-        }
-        val wakePoll = StructPollfd().apply {
-            fd = wakeRead
-            events = OsConstants.POLLIN.toShort()
-        }
-        val fds = arrayOf(tunPoll, wakePoll)
         while (!woken) {
+            tunPoll.revents = 0
+            wakePoll.revents = 0
             val ready = try {
                 // 有唤醒管道时本可以无限等；留一个超时只是兜底，防止唤醒信号意外丢失时线程永远不退出。
-                Os.poll(fds, POLL_TIMEOUT_MS)
+                Os.poll(pollFds, POLL_TIMEOUT_MS)
             } catch (e: ErrnoException) {
                 if (e.errno == OsConstants.EINTR) continue
                 return -1

@@ -162,16 +162,19 @@ class NcmDataPath(
     }
 
     /**
-     * 停止并等两个线程退出（最多 [Timing.joinTimeoutMs]）。可在任意线程、重复调用；
-     * 在搬运线程上调时不等它自己。返回两个线程是否都已退出。
+     * 停止并等两个线程退出（最多 [Timing.joinTimeoutMs]）。可在任意线程、重复调用。
+     * 在搬运线程自身调用时无法等自己退出，直接返回 false（调用方不得据此关闭仍在使用的端口/隧道）；
+     * 其他情况只有两个线程都确认退出才返回 true。
      */
     fun stop(): Boolean {
         running.set(false)
         tunnel.wakeup()
+        val current = Thread.currentThread()
+        if (current === receiver || current === transmitter) return false
         val deadline = System.nanoTime() + timing.joinTimeoutMs * 1_000_000
         var allStopped = true
         for (thread in listOf(receiver, transmitter)) {
-            if (thread == null || thread === Thread.currentThread()) continue
+            if (thread == null) continue
             val remainingMs = (deadline - System.nanoTime()) / 1_000_000
             if (remainingMs > 0) {
                 try {
