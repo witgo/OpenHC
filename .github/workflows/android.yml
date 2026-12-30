@@ -16,5 +16,38 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
-      - name: 检查并构建调试包
-        run: ./gradlew --console=plain check assembleDebug
+      - name: 准备可选的发布签名与连接参数
+        env:
+          SIGNING_PROPERTIES: ${{ secrets.OPENHC_SIGNING_PROPERTIES }}
+          IDENTITY_JSON: ${{ secrets.OPENHC_IDENTITY_JSON }}
+        run: |
+          if [ -n "$SIGNING_PROPERTIES" ]; then
+            printf '%s\n' "$SIGNING_PROPERTIES" > "$RUNNER_TEMP/signing.properties"
+            echo "OPENHC_SIGNING=$RUNNER_TEMP/signing.properties" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$IDENTITY_JSON" ]; then
+            mkdir -p "$RUNNER_TEMP/identity"
+            printf '%s\n' "$IDENTITY_JSON" > "$RUNNER_TEMP/identity/openhc-identity.json"
+            echo "OPENHC_IDENTITY_DIR=$RUNNER_TEMP/identity" >> "$GITHUB_ENV"
+          fi
+      - name: 检查、单元测试、调试/发布包与仪器测试编译
+        run: ./gradlew --console=plain check assembleDebug assembleRelease assembleDebugAndroidTest
+      - name: 校验发布包（R8/资源/基线/签名/身份资产）
+        run: |
+          args=""
+          if [ -n "$OPENHC_SIGNING" ]; then args="$args --require-signature"; fi
+          if [ -n "$OPENHC_IDENTITY_DIR" ]; then args="$args --require-identity"; fi
+          python3 tools/check_release.py $args
+      - name: 启用 KVM（Android 模拟器）
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: 运行 Android 仪器化测试
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          script: ./gradlew --console=plain connectedDebugAndroidTest
