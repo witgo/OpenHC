@@ -143,6 +143,20 @@ class BluetoothInitiatorTest {
     }
 
     @Test
+    fun acceptedCmd4WithInvalidUuidCountsAsRejected() {
+        for (bad in listOf(byteArrayOf(1, 2, 3), ByteArray(15), ByteArray(17), ByteArray(0))) {
+            val s = requested()
+            val events = s.feed(cmd4(SocketMessages.STATUS_ACCEPTED, 8, uuid = bad))
+            assertTrue(events.none { it is NearbyEvent.AuthChannelReady }, "非法 uuid（${bad.size} 字节）不应产生 AuthChannelReady")
+            val discarded = events.filterIsInstance<NearbyEvent.InputDiscarded>().single()
+            assertTrue(discarded.reason.contains("uuid 不是 16 字节"), discarded.reason)
+            assertEquals(SocketMessages.STATUS_REJECTED, events.filterIsInstance<NearbyEvent.AuthChannelRejected>().single().status)
+            // 应答只认第一条：之后合法应答按未处理交出。
+            assertTrue(s.feed(cmd4(SocketMessages.STATUS_ACCEPTED, 8)).single() is NearbyEvent.Unhandled)
+        }
+    }
+
+    @Test
     fun cmd4ForAnotherTagOrBusinessIsHandedOutAndTheRightOneStillCounts() {
         val s = requested()
         val wrongTag = s.feed(cmd4(SocketMessages.STATUS_ACCEPTED, 8, tag = "别的手机".toByteArray()))

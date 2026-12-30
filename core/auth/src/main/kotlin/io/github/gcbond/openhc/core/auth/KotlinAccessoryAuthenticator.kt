@@ -88,33 +88,38 @@ class KotlinAccessoryAuthenticator(
     @Throws(MalformedMessageException::class)
     override fun onMessage(message: String): List<AccessoryAction> {
         if (isFinished) return emptyList()
-        val root = try {
-            parseJsonObject(message, "认证消息")
-        } catch (e: MalformedMessageException) {
-            finish()
+        return try {
+            val root = parseJsonObject(message, "认证消息")
+            onParsedMessage(root)
+        } catch (e: Throwable) {
+            if (!isFinished) finish()
             throw e
         }
-        return onParsedMessage(root)
     }
 
     /** 已经由调用方解析成 [JsonObject] 的消息：不再重复解析同一份 JSON。 */
     @Throws(MalformedMessageException::class)
     internal fun onParsedMessage(root: JsonObject): List<AccessoryAction> {
         if (isFinished) return emptyList()
-        val code = try {
-            root["message"].strictInt() ?: throw MalformedMessageException("认证消息缺少整数 message 字段")
-        } catch (e: MalformedMessageException) {
-            finish()
+        return try {
+            val code = try {
+                root["message"].strictInt() ?: throw MalformedMessageException("认证消息缺少整数 message 字段")
+            } catch (e: MalformedMessageException) {
+                finish()
+                throw e
+            }
+            if (code == HiChainCode.INFORM_MESSAGE) {
+                // 对端的错误通知：认证结束，不回包（否则双方会互发通知）。
+                // 识别错误通知时字段名区分大小写。
+                val errorCode = (root["payload"] as? JsonObject)?.get("errorCode").numberAsInt() ?: HcError.INPUT_ERROR.code
+                finish()
+                return listOf(AccessoryAction.Failed(AuthFailure.Peer(errorCode)))
+            }
+            receive(root)
+        } catch (e: Throwable) {
+            if (!isFinished) finish()
             throw e
         }
-        if (code == HiChainCode.INFORM_MESSAGE) {
-            // 对端的错误通知：认证结束，不回包（否则双方会互发通知）。
-            // 识别错误通知时字段名区分大小写。
-            val errorCode = (root["payload"] as? JsonObject)?.get("errorCode").numberAsInt() ?: HcError.INPUT_ERROR.code
-            finish()
-            return listOf(AccessoryAction.Failed(AuthFailure.Peer(errorCode)))
-        }
-        return receive(root)
     }
 
     private fun receive(root: JsonObject): List<AccessoryAction> {
@@ -137,6 +142,9 @@ class KotlinAccessoryAuthenticator(
         } catch (f: SilentFailure) {
             error = f.error
             silent = true
+        } catch (e: Exception) {
+            // 未预期异常也按认证失败收尾并清理密钥，不把半成品状态留在内存里。
+            error = HcError.INNER_ERROR
         }
         if (error != null) {
             if (!silent) actions += AccessoryAction.Send(HiChainBuild.inform(error.code))
@@ -352,6 +360,14 @@ class KotlinAccessoryAuthenticator(
         sessionKey?.let { java.util.Arrays.fill(it, 0) }
         sessionKey = null
         pin?.let { java.util.Arrays.fill(it, 0) }
+    }
+
+    /** 幂等清理：结束认证并把密码、连接码、临时密钥与子协议对象全部清掉。 */
+    override fun close() {
+        finish()
+        pake = null
+        sts = null
+        pakeClientBuilt = false
     }
 
     /** 原库在这种情形下不回包（会崩溃）。 */

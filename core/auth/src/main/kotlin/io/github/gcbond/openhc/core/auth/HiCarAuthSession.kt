@@ -75,9 +75,12 @@ class HiCarAuthSession(
                 if (isFinished) break
                 actions += onJsonMessage(message)
             }
+            if (isFinished) finishSession()
             return actions
-        } catch (e: MalformedMessageException) {
+        } catch (e: Throwable) {
             isFinished = true
+            releaseAuthenticator()
+            generatedPin = null
             throw e
         }
     }
@@ -86,18 +89,51 @@ class HiCarAuthSession(
     fun onConnectionClosed(): List<HiCarAuthAction> {
         if (isFinished) return emptyList()
         isFinished = true
-        return listOf(HiCarAuthAction.Failed(AuthFailure.ConnectionClosed(framer.hasPendingData)))
+        val incomplete = framer.hasPendingData
+        releaseAuthenticator()
+        generatedPin = null
+        return listOf(HiCarAuthAction.Failed(AuthFailure.ConnectionClosed(incomplete)))
+    }
+
+    /** 主动结束会话并清零认证器中的密码、连接码与临时密钥；可重复调用。 */
+    fun close() {
+        isFinished = true
+        releaseAuthenticator()
+        generatedPin = null
+    }
+
+    private fun finishSession() {
+        isFinished = true
+        releaseAuthenticator()
+        generatedPin = null
+    }
+
+    private fun releaseAuthenticator() {
+        val current = authenticator
+        authenticator = null
+        try {
+            current?.close()
+        } catch (_: RuntimeException) {
+            // 清理失败也不能让旧密钥继续被会话引用。
+        }
     }
 
     /** 处理一条完整的外层 JSON 消息。 */
     internal fun onJsonMessage(text: String): List<HiCarAuthAction> {
-        val root = parseJsonObject(text, "认证外层消息")
-        val operType = root["oper_type"].strictInt() ?: throw MalformedMessageException("缺少整数 oper_type")
-        val data = root.exactString("data") ?: throw MalformedMessageException("缺少字符串 data")
-        return when (operType) {
-            OPER_HANDSHAKE -> onHandshake(root, data)
-            OPER_HICHAIN -> onHiChain(data)
-            else -> throw MalformedMessageException("不支持的 oper_type: $operType")
+        try {
+            val root = parseJsonObject(text, "认证外层消息")
+            val operType = root["oper_type"].strictInt() ?: throw MalformedMessageException("缺少整数 oper_type")
+            val data = root.exactString("data") ?: throw MalformedMessageException("缺少字符串 data")
+            return when (operType) {
+                OPER_HANDSHAKE -> onHandshake(root, data)
+                OPER_HICHAIN -> onHiChain(data)
+                else -> throw MalformedMessageException("不支持的 oper_type: $operType")
+            }
+        } catch (e: Throwable) {
+            isFinished = true
+            releaseAuthenticator()
+            generatedPin = null
+            throw e
         }
     }
 
@@ -123,41 +159,50 @@ class HiCarAuthSession(
         val repeat = previous?.let {
             HiCarAuthAction.Note("手机在认证数据交换之前重发了设备握手（第 $handshakes 次；上次 has_pin=${it.hasPin}），按这次的握手重新应答")
         }
-        authenticator = null
+        releaseAuthenticator()
         mode = null
         val phone = PhoneHandshake(deviceId, hasPin, usbConnection, version, body)
         handshake = phone
         if (usbConnection != config.usbConnection) {
             // 有线会话收到无线握手，或反过来：两边对连接方式的理解不一致。
-            isFinished = true
+            finishSession()
             return listOfNotNull(repeat, HiCarAuthAction.Note("手机握手：$flags"), HiCarAuthAction.Failed(AuthFailure.UnsupportedConnection))
         }
         val pin = if (hasPin) config.pin ?: (generatedPin ?: PinCodes.random(random).also { generatedPin = it }) else null
         val auth = authenticators.create(AccessoryAuthConfig(config.service, config.selfAuthId, deviceId, pin))
-        val note = HiCarAuthAction.Note("手机握手：$flags；本机有这台手机的配对记录=${auth.peerTrusted}")
-        if (!hasPin && !auth.peerTrusted) {
-            // 手机要求免码回连，但本机没有它的信任记录：不回应答，由上层断开。
+        try {
+            val note = HiCarAuthAction.Note("手机握手：$flags；本机有这台手机的配对记录=${auth.peerTrusted}")
+            if (!hasPin && !auth.peerTrusted) {
+                // 手机要求免码回连，但本机没有它的信任记录：不回应答，由上层断开。
+                auth.close()
+                finishSession()
+                return listOfNotNull(repeat, note, HiCarAuthAction.Failed(AuthFailure.NotTrusted))
+            }
+            authenticator = auth
+            val authMode = if (hasPin) AuthMode.PIN_PAIRING else AuthMode.TRUSTED_RECONNECT
+            mode = authMode
+            // 同一认证连接可能重发握手，每次都要按这次声明的能力重新选择桌面。
+            mirror = if (config.mirror) PhoneMirror.negotiate(body) else null
+            val detail = deviceInfo(phone)
+            val info = CompactJson.writeStringMap(if (mirror == null) detail else detail + PhoneMirror.DESKTOP_INFO)
+            val response = StringBuilder(envelopeHead(OPER_HANDSHAKE, info))
+                .append(",\"usb_connection\":").append(config.usbConnection)
+            // 无线时手机已经从二维码或用户输入拿到连接码，车机不下发。
+            if (pin != null && config.usbConnection) response.append(",\"pin_code\":").append(CompactJson.quote(pin))
+            response.append('}')
+            return listOfNotNull(
+                repeat,
+                note,
+                HiCarAuthAction.Send(response.toString().toByteArray(Charsets.UTF_8)),
+                HiCarAuthAction.HandshakeAnswered(deviceId, authMode, pin),
+            )
+        } catch (e: Throwable) {
+            auth.close()
+            authenticator = null
             isFinished = true
-            return listOfNotNull(repeat, note, HiCarAuthAction.Failed(AuthFailure.NotTrusted))
+            generatedPin = null
+            throw e
         }
-        authenticator = auth
-        val authMode = if (hasPin) AuthMode.PIN_PAIRING else AuthMode.TRUSTED_RECONNECT
-        mode = authMode
-        // 同一认证连接可能重发握手，每次都要按这次声明的能力重新选择桌面。
-        mirror = if (config.mirror) PhoneMirror.negotiate(body) else null
-        val detail = deviceInfo(phone)
-        val info = CompactJson.writeStringMap(if (mirror == null) detail else detail + PhoneMirror.DESKTOP_INFO)
-        val response = StringBuilder(envelopeHead(OPER_HANDSHAKE, info))
-            .append(",\"usb_connection\":").append(config.usbConnection)
-        // 无线时手机已经从二维码或用户输入拿到连接码，车机不下发。
-        if (pin != null && config.usbConnection) response.append(",\"pin_code\":").append(CompactJson.quote(pin))
-        response.append('}')
-        return listOfNotNull(
-            repeat,
-            note,
-            HiCarAuthAction.Send(response.toString().toByteArray(Charsets.UTF_8)),
-            HiCarAuthAction.HandshakeAnswered(deviceId, authMode, pin),
-        )
     }
 
     private fun onHiChain(data: String): List<HiCarAuthAction> {
@@ -200,6 +245,7 @@ class HiCarAuthSession(
         }
         val answer = if (replies.isEmpty()) "不回" else "回 ${replies.joinToString("、")}"
         actions.add(0, HiCarAuthAction.Note("认证库消息：收到 $received，$answer"))
+        if (isFinished) finishSession()
         return actions
     }
 

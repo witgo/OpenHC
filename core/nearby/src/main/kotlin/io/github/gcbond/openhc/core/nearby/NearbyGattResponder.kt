@@ -13,13 +13,21 @@ import java.util.UUID
  * | 写不认识的特征 | 「不允许写」 |
  * | 读、写 `2A01` / `2A03` 的 CCCD | 读回当前值；写只收偏移 0 的 2 字节，记下来（`2A01` 初值开、`2A03` 初值关） |
  *
- * 状态按客户端（地址文本）分开记，客户端断开就丢掉。收到的完整写入经 [Write.received] 交给调用方记日志。
+ * 状态按客户端（地址文本）分开记，客户端断开就丢掉；同一地址重连会重置上次留下的状态。
+ * 最多同时记 [maxClients] 个客户端，超出后不再为新地址保存状态，避免地址表无限增长。
+ * 收到的完整写入经 [Write.received] 交给调用方记日志。
  * 线程安全：方法都加锁（安卓的 GATT 回调在不同的线程上）。
  */
 class NearbyGattResponder(
     /** 一次分段写最多攒多少字节，超出就拒绝（防止对端无限攒）。 */
     private val maxPreparedBytes: Int = DEFAULT_MAX_PREPARED_BYTES,
+    /** 最多同时记录多少个客户端的状态（对端重复连接地址不会无限增长）。 */
+    private val maxClients: Int = DEFAULT_MAX_CLIENTS,
 ) {
+    init {
+        require(maxPreparedBytes >= 0) { "maxPreparedBytes 不能为负" }
+        require(maxClients > 0) { "maxClients 必须为正" }
+    }
     /** 回给客户端的状态码和值。 */
     class Reply(val status: Int, value: ByteArray?) {
         private val bytes = value?.copyOf()
@@ -42,14 +50,26 @@ class NearbyGattResponder(
 
     private val clients = HashMap<String, Client>()
 
+    /**
+     * 一个客户端连上了。同一地址再次连上会丢掉它上次留下的 CCCD 和分段写状态；
+     * 已经记满 [maxClients] 个不同地址时不再记录新地址，返回 false。
+     */
     @Synchronized
-    fun connected(client: String) {
-        clients.getOrPut(client) { Client() }
+    fun connected(client: String): Boolean {
+        if (client !in clients && clients.size >= maxClients) return false
+        clients[client] = Client()
+        return true
     }
 
     @Synchronized
     fun disconnected(client: String) {
         clients.remove(client)
+    }
+
+    private fun clientFor(client: String): Client? {
+        clients[client]?.let { return it }
+        if (clients.size >= maxClients) return null
+        return Client().also { clients[client] = it }
     }
 
     /** 当前连着的客户端数。 */
@@ -60,7 +80,6 @@ class NearbyGattResponder(
         if (characteristic != NearbyGatt.LEGACY_EXCHANGE) return Reply(STATUS_READ_NOT_PERMITTED, null)
         val value = NearbyGatt.LEGACY_BUSY
         if (offset < 0 || offset > value.size) return Reply(STATUS_INVALID_OFFSET, null)
-        clients.getOrPut(client) { Client() }
         return Reply(STATUS_SUCCESS, value.copyOfRange(offset, value.size))
     }
 
@@ -73,7 +92,8 @@ class NearbyGattResponder(
             if (offset != 0) return Write(Reply(STATUS_INVALID_OFFSET, null), characteristic, null)
             return Write(Reply(STATUS_SUCCESS, data), characteristic, data)
         }
-        val state = clients.getOrPut(client) { Client() }
+        val state = clientFor(client)
+            ?: return Write(Reply(STATUS_PREPARE_QUEUE_FULL, null), characteristic, null)
         // 先校验、后修改状态：新特征的请求被拒绝时不破坏之前已合法的准备数据。
         if (state.preparedFor != null && state.preparedFor != characteristic) {
             if (offset != 0) return Write(Reply(STATUS_INVALID_OFFSET, null), characteristic, null)
@@ -117,7 +137,8 @@ class NearbyGattResponder(
         clientConfigInitial(characteristic, descriptor) ?: return Reply(STATUS_WRITE_NOT_PERMITTED, null)
         if (offset != 0) return Reply(STATUS_INVALID_OFFSET, null)
         if (value == null || value.size != CLIENT_CONFIG_LENGTH) return Reply(STATUS_INVALID_ATTRIBUTE_LENGTH, null)
-        clients.getOrPut(client) { Client() }.clientConfig[characteristic] = value.copyOf()
+        val state = clientFor(client) ?: return Reply(STATUS_INSUFFICIENT_RESOURCES, null)
+        state.clientConfig[characteristic] = value.copyOf()
         return Reply(STATUS_SUCCESS, value)
     }
 
@@ -147,8 +168,10 @@ class NearbyGattResponder(
         const val STATUS_INVALID_OFFSET = 0x07
         const val STATUS_PREPARE_QUEUE_FULL = 0x09
         const val STATUS_INVALID_ATTRIBUTE_LENGTH = 0x0D
+        const val STATUS_INSUFFICIENT_RESOURCES = 0x11
 
         const val DEFAULT_MAX_PREPARED_BYTES = 4096
+        const val DEFAULT_MAX_CLIENTS = 8
         private const val CLIENT_CONFIG_LENGTH = 2
 
         /** 控制帧的帧头字节。 */

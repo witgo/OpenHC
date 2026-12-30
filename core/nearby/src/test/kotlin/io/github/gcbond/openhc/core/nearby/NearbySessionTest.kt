@@ -47,6 +47,9 @@ class NearbySessionTest {
             SocketMessages.encodeRequest(SocketMessages.Request(6, businessId, tag.toByteArray(), protocol, null)),
         )
 
+    private fun socketRequestWithTag(businessId: Int, tag: ByteArray, protocol: Int) =
+        encodeTlv(3, SocketMessages.encodeRequest(SocketMessages.Request(6, businessId, tag, protocol, null)))
+
     /** 跑完一次加密握手，消耗随机序列里的 connectId、种子 A、种子 B。 */
     private fun handshaken(random: FixedSecureRandom): NearbySession {
         val s = session(random)
@@ -346,5 +349,35 @@ class NearbySessionTest {
         assertFalse(text.contains("0123456789AB"), text)
         assertFalse(text.contains("77:88"), text)
         assertFalse(text.contains(Vectors.DEVICE_ID_1.take(8)), text)
+    }
+
+    @Test
+    fun peerTagInSocketRequestedIsSanitizedAndLimited() {
+        val s = handshaken(FixedSecureRandom(connectIdBytes, Vectors.SEED_A, Vectors.SEED_B))
+        val hostile = "hicarAuth\n\r\t\u0000中文".toByteArray(Charsets.UTF_8) +
+            "A".repeat(70).toByteArray(Charsets.UTF_8)
+        val event = assertIs<NearbyEvent.SocketRequested>(
+            s.feed(phoneEncrypted(4, socketRequestWithTag(21, hostile, 1), Vectors.SEED_D)).single(),
+        )
+        val expected = "hicarAuth" + "?".repeat(6) + "A".repeat(49) + "…"
+        assertEquals(expected, event.tag)
+        assertEquals(MAX_TAG_CHARS + 1, event.tag.length)
+        assertTrue(event.tag.all { it in ' '..'~' || it == '…' }, event.tag)
+        assertTrue(event.toString().contains("标签=$expected"), event.toString())
+        assertFalse(event.toString().contains('\n') || event.toString().contains('\u0000'), event.toString())
+    }
+
+    @Test
+    fun peerTagInRejectedSocketRequestIsSanitized() {
+        val s = session(FixedSecureRandom(connectIdBytes))
+        s.start(0)
+        val hostile = "x\n".toByteArray(Charsets.UTF_8) + "中".toByteArray(Charsets.UTF_8)
+        val out = s.feed(phonePlain(4, socketRequestWithTag(19, hostile, 1)))
+        assertEquals(listOf("Send", "SocketRequestRejected"), kinds(out))
+        val rejected = assertIs<NearbyEvent.SocketRequestRejected>(out[1])
+        assertEquals("x??", rejected.tag)
+        assertTrue(rejected.toString().contains("标签=x??"), rejected.toString())
+        assertFalse(rejected.toString().contains('\n'), rejected.toString())
+        assertFalse(rejected.reason.isBlank())
     }
 }

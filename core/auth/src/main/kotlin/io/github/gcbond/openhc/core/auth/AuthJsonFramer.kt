@@ -12,7 +12,10 @@ import java.nio.charset.CharacterCodingException
  * 字符会留到下次。消息之间只允许 JSON 空白；单条超过 [maxMessageBytes] 字节、不是以 `{` 开头或不是合法
  * UTF-8 都抛 [MalformedMessageException]。
  */
-internal class AuthJsonFramer(private val maxMessageBytes: Int = MAX_MESSAGE_BYTES) {
+internal class AuthJsonFramer(
+    private val maxMessageBytes: Int = MAX_MESSAGE_BYTES,
+    private val maxNestingDepth: Int = MAX_NESTING_DEPTH,
+) {
     private val current = ByteArrayOutputStream()
     private var started = false
     private var depth = 0
@@ -51,7 +54,10 @@ internal class AuthJsonFramer(private val maxMessageBytes: Int = MAX_MESSAGE_BYT
             }
             when (b) {
                 QUOTE -> inString = true
-                OPEN_BRACE, OPEN_BRACKET -> depth++
+                OPEN_BRACE, OPEN_BRACKET -> {
+                    depth++
+                    if (depth > maxNestingDepth) throw MalformedMessageException("认证消息嵌套层级超过 $maxNestingDepth")
+                }
                 CLOSE_BRACE, CLOSE_BRACKET -> {
                     depth--
                     if (depth == 0) {
@@ -74,6 +80,9 @@ internal class AuthJsonFramer(private val maxMessageBytes: Int = MAX_MESSAGE_BYT
     companion object {
         /** 单条认证消息的上限（字节）。正常流程里最长的一条约 1.1 KB。 */
         const val MAX_MESSAGE_BYTES = 10240
+
+        /** JSON 对象/数组的最大嵌套层数，防止超深嵌套触发解析栈溢出。 */
+        const val MAX_NESTING_DEPTH = 64
 
         private const val SPACE = 0x20
         private const val TAB = 0x09

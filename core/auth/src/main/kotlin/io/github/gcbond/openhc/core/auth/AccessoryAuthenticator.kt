@@ -21,6 +21,12 @@ interface AccessoryAuthenticator {
     val isFinished: Boolean
 
     /**
+     * 结束会话并清零内存里的密码、连接码和临时密钥。在连接关闭、认证失败、认证器被替换时调用；
+     * 可重复调用。默认实现为空，方便只用于测试的假实现。
+     */
+    fun close() {}
+
+    /**
      * 处理一条手机发来的认证消息。
      *
      * @return 依次执行的动作：[AccessoryAction.Send] 要按顺序发给手机；最后可能跟一个

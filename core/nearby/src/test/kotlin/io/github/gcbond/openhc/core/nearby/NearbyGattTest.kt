@@ -1,5 +1,6 @@
 package io.github.gcbond.openhc.core.nearby
 
+import io.github.gcbond.openhc.core.nearby.NearbyGattResponder.Companion.STATUS_INSUFFICIENT_RESOURCES
 import io.github.gcbond.openhc.core.nearby.NearbyGattResponder.Companion.STATUS_INVALID_ATTRIBUTE_LENGTH
 import io.github.gcbond.openhc.core.nearby.NearbyGattResponder.Companion.STATUS_INVALID_OFFSET
 import io.github.gcbond.openhc.core.nearby.NearbyGattResponder.Companion.STATUS_PREPARE_QUEUE_FULL
@@ -10,6 +11,7 @@ import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -190,5 +192,92 @@ class NearbyGattTest {
         assertEquals("0 字节", NearbyGattResponder.describe(ByteArray(0)))
         assertTrue(NearbyGattResponder.describe(byteArrayOf(0x7F, 1, 2)).startsWith("3 字节，首字节 7F（像"))
         assertEquals("2 字节，首字节 01", NearbyGattResponder.describe(byteArrayOf(1, 2)))
+    }
+
+    @Test
+    fun connectedReturnsBooleanAndEnforcesMaxClients() {
+        val r = NearbyGattResponder(maxClients = 2)
+        assertTrue(r.connected(phone))
+        assertTrue(r.connected(phone), "同一地址重连不占新名额")
+        assertEquals(1, r.connectedCount)
+        assertTrue(r.connected(other))
+        val third = "02:00:00:00:00:03"
+        assertFalse(r.connected(third), "满额后新地址被拒绝")
+        assertEquals(2, r.connectedCount)
+        assertFalse(r.connected(third), "再次尝试仍被拒绝")
+        assertEquals(2, r.connectedCount)
+        assertTrue(r.connected(phone), "已记录的地址重连仍成功")
+        assertEquals(2, r.connectedCount)
+        r.disconnected(phone)
+        assertTrue(r.connected(third), "腾出名额后可接入")
+        assertEquals(2, r.connectedCount)
+    }
+
+    @Test
+    fun reconnectResetsPreparedAndClientConfigState() {
+        val r = NearbyGattResponder()
+        assertTrue(r.connected(phone))
+        assertEquals(
+            STATUS_SUCCESS,
+            r.writeDescriptor(phone, NearbyGatt.SYNERGY_NOTIFY, NearbyGatt.CLIENT_CONFIG, 0, byteArrayOf(1, 0)).status,
+        )
+        assertTrue(r.notificationsEnabled(phone, NearbyGatt.SYNERGY_NOTIFY))
+        assertEquals(STATUS_SUCCESS, r.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(1, 2)).reply.status)
+
+        assertTrue(r.connected(phone), "同一地址重连")
+        assertEquals(1, r.connectedCount)
+        assertFalse(r.notificationsEnabled(phone, NearbyGatt.SYNERGY_NOTIFY), "CCCD 应重置为初值")
+        assertContentEquals(byteArrayOf(0, 0), r.readDescriptor(phone, NearbyGatt.SYNERGY_NOTIFY, NearbyGatt.CLIENT_CONFIG, 0).value)
+        assertNull(r.executeWrite(phone, true).received, "分段写状态应重置")
+    }
+
+    @Test
+    fun readsDoNotCreateClientState() {
+        val r = NearbyGattResponder()
+        assertEquals(STATUS_SUCCESS, r.readCharacteristic(phone, NearbyGatt.LEGACY_EXCHANGE, 0).status)
+        assertEquals(STATUS_SUCCESS, r.readDescriptor(phone, NearbyGatt.NOTIFICATION, NearbyGatt.CLIENT_CONFIG, 0).status)
+        assertEquals(0, r.connectedCount)
+    }
+
+    @Test
+    fun fullClientTableRejectsNewPreparedAndDescriptorWrites() {
+        val r = NearbyGattResponder(maxClients = 1)
+        assertTrue(r.connected(phone))
+        val prepared = r.writeCharacteristic(other, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(1))
+        assertEquals(STATUS_PREPARE_QUEUE_FULL, prepared.reply.status)
+        assertNull(prepared.received)
+        val descriptor = r.writeDescriptor(other, NearbyGatt.SYNERGY_NOTIFY, NearbyGatt.CLIENT_CONFIG, 0, byteArrayOf(1, 0))
+        assertEquals(STATUS_INSUFFICIENT_RESOURCES, descriptor.status)
+        assertEquals(1, r.connectedCount)
+        assertFalse(r.notificationsEnabled(other, NearbyGatt.SYNERGY_NOTIFY))
+        assertNull(r.executeWrite(other, true).received)
+        assertEquals(STATUS_SUCCESS, r.readCharacteristic(other, NearbyGatt.LEGACY_EXCHANGE, 0).status)
+        assertEquals(1, r.connectedCount)
+
+        // 已记录的客户端不受满额影响。
+        assertEquals(STATUS_SUCCESS, r.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(3)).reply.status)
+        assertEquals(
+            STATUS_SUCCESS,
+            r.writeDescriptor(phone, NearbyGatt.SYNERGY_NOTIFY, NearbyGatt.CLIENT_CONFIG, 0, byteArrayOf(1, 0)).status,
+        )
+        assertTrue(r.notificationsEnabled(phone, NearbyGatt.SYNERGY_NOTIFY))
+        assertEquals(1, r.connectedCount)
+    }
+
+    @Test
+    fun constructorRejectsInvalidLimitsAndDefaultIsEight() {
+        assertFailsWith<IllegalArgumentException> { NearbyGattResponder(maxClients = 0) }
+        assertFailsWith<IllegalArgumentException> { NearbyGattResponder(maxClients = -1) }
+        assertFailsWith<IllegalArgumentException> { NearbyGattResponder(maxPreparedBytes = -1) }
+        assertEquals(8, NearbyGattResponder.DEFAULT_MAX_CLIENTS)
+        assertEquals(0x11, NearbyGattResponder.STATUS_INSUFFICIENT_RESOURCES)
+
+        val r = NearbyGattResponder()
+        for (i in 0 until NearbyGattResponder.DEFAULT_MAX_CLIENTS) {
+            assertTrue(r.connected("02:00:00:00:01:" + i.toString().padStart(2, '0')), "第 $i 个客户端")
+        }
+        assertEquals(NearbyGattResponder.DEFAULT_MAX_CLIENTS, r.connectedCount)
+        assertFalse(r.connected("02:00:00:00:01:08"))
+        assertEquals(NearbyGattResponder.DEFAULT_MAX_CLIENTS, r.connectedCount)
     }
 }

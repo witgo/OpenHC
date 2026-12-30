@@ -421,6 +421,220 @@ class HiCarAuthSessionTest {
         assertEquals(JsonPrimitive("x").toString(), "\"x\"")
     }
 
+    private class FakeAuthenticator(
+        override val peerTrusted: Boolean = true,
+        private val handler: (String) -> List<AccessoryAction> = { emptyList() },
+    ) : AccessoryAuthenticator {
+        override var isFinished: Boolean = false
+            private set
+        var closeCount = 0
+            private set
+
+        override fun close() {
+            closeCount++
+            isFinished = true
+        }
+
+        override fun onMessage(message: String): List<AccessoryAction> = handler(message)
+    }
+
+    private fun fakeSession(
+        created: MutableList<FakeAuthenticator>,
+        pin: String? = null,
+        peerTrusted: Boolean = true,
+        handler: (String) -> List<AccessoryAction> = { emptyList() },
+        info: (PhoneHandshake) -> Map<String, String> = { carInfo },
+    ) = HiCarAuthSession(
+        HiCarAuthConfig(Synthetic.SERVICE, Synthetic.CAR_ID, env["version"]!!.jsonPrimitive.content, pin),
+        AccessoryAuthenticatorFactory { FakeAuthenticator(peerTrusted, handler).also { created += it } },
+        SecureRandom(),
+        info,
+    )
+
+    @Test
+    fun closeIsIdempotentAndReleasesAuthenticator() {
+        val created = ArrayList<FakeAuthenticator>()
+        val s = fakeSession(created)
+        s.feed(bytes(handshake(true)))
+        assertEquals(1, created.size)
+        assertTrue(field(s, "generatedPin") != null, "自动生成的连接码应保留在会话里")
+
+        s.close()
+        assertTrue(s.isFinished)
+        assertEquals(1, created[0].closeCount)
+        assertTrue(created[0].isFinished)
+        assertNull(field(s, "authenticator"))
+        assertNull(field(s, "generatedPin"))
+
+        s.close()
+        assertEquals(1, created[0].closeCount, "重复 close 不应再次释放")
+        assertEquals(emptyList(), s.feed(bytes(handshake(true))))
+        assertEquals(1, created.size)
+    }
+
+    @Test
+    fun connectionClosedReleasesAuthenticator() {
+        val created = ArrayList<FakeAuthenticator>()
+        val s = fakeSession(created)
+        s.feed(bytes(handshake(true)))
+        val actions = s.onConnectionClosed()
+        assertIs<AuthFailure.ConnectionClosed>(assertIs<HiCarAuthAction.Failed>(actions.single()).failure)
+        assertTrue(s.isFinished)
+        assertEquals(1, created[0].closeCount)
+        assertNull(field(s, "authenticator"))
+        assertNull(field(s, "generatedPin"))
+        assertEquals(emptyList(), s.onConnectionClosed())
+        s.close()
+        assertEquals(1, created[0].closeCount)
+    }
+
+    @Test
+    fun repeatedHandshakeReleasesPreviousAuthenticator() {
+        val created = ArrayList<FakeAuthenticator>()
+        val s = fakeSession(created)
+        s.feed(bytes(handshake(true)))
+        s.feed(bytes(handshake(true)))
+        assertEquals(2, created.size)
+        assertEquals(1, created[0].closeCount, "旧认证器应在新建前释放")
+        assertEquals(0, created[1].closeCount)
+        assertTrue(field(s, "authenticator") === created[1])
+    }
+
+    @Test
+    fun malformedMessagesReleaseAuthenticator() {
+        val cases = listOf(
+            "{\"a\":" + "[".repeat(AuthJsonFramer.MAX_NESTING_DEPTH + 4) + "]".repeat(AuthJsonFramer.MAX_NESTING_DEPTH + 4) + "}",
+            "{\"oper_type\":9,\"data\":\"{}\"}",
+        )
+        for (bad in cases) {
+            val created = ArrayList<FakeAuthenticator>()
+            val s = fakeSession(created)
+            s.feed(bytes(handshake(true)))
+            assertFailsWith<MalformedMessageException> { s.feed(bytes(bad)) }
+            assertTrue(s.isFinished)
+            assertEquals(1, created[0].closeCount)
+            assertNull(field(s, "authenticator"))
+            assertNull(field(s, "generatedPin"))
+        }
+    }
+
+    @Test
+    fun deviceInfoFailureClosesNewAuthenticator() {
+        val created = ArrayList<FakeAuthenticator>()
+        val s = fakeSession(created, info = { throw IllegalStateException("车型信息读不到") })
+        val e = assertFailsWith<IllegalStateException> { s.feed(bytes(handshake(true))) }
+        assertEquals("车型信息读不到", e.message)
+        assertTrue(s.isFinished)
+        assertEquals(1, created[0].closeCount)
+        assertNull(field(s, "authenticator"))
+        assertNull(field(s, "generatedPin"))
+        assertEquals(emptyList(), s.feed(bytes(handshake(true))))
+    }
+
+    @Test
+    fun factoryFailureReleasesSessionAndPin() {
+        val created = ArrayList<FakeAuthenticator>()
+        var calls = 0
+        val s = HiCarAuthSession(
+            HiCarAuthConfig(Synthetic.SERVICE, Synthetic.CAR_ID, env["version"]!!.jsonPrimitive.content, null),
+            AccessoryAuthenticatorFactory { config ->
+                calls++
+                if (calls > 1) throw IllegalStateException("工厂失败")
+                FakeAuthenticator().also { created += it }
+            },
+            SecureRandom(),
+        ) { carInfo }
+        s.feed(bytes(handshake(true)))
+        assertTrue(field(s, "generatedPin") != null)
+        val e = assertFailsWith<IllegalStateException> { s.feed(bytes(handshake(true))) }
+        assertEquals("工厂失败", e.message)
+        assertTrue(s.isFinished)
+        assertEquals(1, created[0].closeCount)
+        assertNull(field(s, "authenticator"))
+        assertNull(field(s, "generatedPin"))
+    }
+
+    @Test
+    fun authenticatorThrowOnHiChainReleasesAndEnds() {
+        val created = ArrayList<FakeAuthenticator>()
+        val s = fakeSession(created, handler = { throw IllegalStateException("认证器内部失败") })
+        s.feed(bytes(handshake(true)))
+        val e = assertFailsWith<IllegalStateException> { s.feed(bytes(phoneEnvelope(3, "{}"))) }
+        assertEquals("认证器内部失败", e.message)
+        assertTrue(s.isFinished)
+        assertEquals(1, created[0].closeCount)
+        assertNull(field(s, "authenticator"))
+        assertNull(field(s, "generatedPin"))
+    }
+
+    @Test
+    fun terminalActionsReleaseAuthenticator() {
+        val succeeded = ArrayList<FakeAuthenticator>()
+        val ok = fakeSession(succeeded, handler = { listOf(AccessoryAction.Succeeded(ByteArray(16) { 7 })) })
+        ok.feed(bytes(handshake(true)))
+        val okActions = ok.feed(bytes(phoneEnvelope(3, "{}")))
+        val okSuccess = assertIs<HiCarAuthAction.Succeeded>(okActions.last())
+        assertContentEquals(ByteArray(16) { 7 }, okSuccess.sessionKey)
+        assertTrue(ok.isFinished)
+        assertEquals(1, succeeded[0].closeCount)
+        assertNull(field(ok, "authenticator"))
+        assertNull(field(ok, "generatedPin"))
+        ok.close()
+        assertEquals(1, succeeded[0].closeCount, "终态后再 close 不应重复释放")
+
+        val failed = ArrayList<FakeAuthenticator>()
+        val ko = fakeSession(
+            failed,
+            handler = { listOf(AccessoryAction.Failed(AuthFailure.Local(HcError.INPUT_ERROR))) },
+        )
+        ko.feed(bytes(handshake(true)))
+        val koActions = ko.feed(bytes(phoneEnvelope(3, "{}")))
+        val koFailure = assertIs<AuthFailure.Local>(assertIs<HiCarAuthAction.Failed>(koActions.last()).failure)
+        assertEquals(HcError.INPUT_ERROR, koFailure.error)
+        assertTrue(ko.isFinished)
+        assertEquals(1, failed[0].closeCount)
+        assertNull(field(ko, "authenticator"))
+        assertNull(field(ko, "generatedPin"))
+    }
+
+    @Test
+    fun notTrustedHandshakeClosesAuthenticatorImmediately() {
+        val created = ArrayList<FakeAuthenticator>()
+        val s = fakeSession(created, peerTrusted = false)
+        val actions = s.feed(bytes(handshake(false)))
+        assertIs<AuthFailure.NotTrusted>(assertIs<HiCarAuthAction.Failed>(actions.last()).failure)
+        assertTrue(s.isFinished)
+        assertEquals(1, created[0].closeCount)
+        assertNull(field(s, "authenticator"))
+    }
+
+    @Test
+    fun authenticatorCloseFailureStillEndsSession() {
+        val s = HiCarAuthSession(
+            HiCarAuthConfig(Synthetic.SERVICE, Synthetic.CAR_ID, env["version"]!!.jsonPrimitive.content, null),
+            AccessoryAuthenticatorFactory {
+                object : AccessoryAuthenticator {
+                    override val peerTrusted = true
+                    override var isFinished = false
+                    override fun close() {
+                        isFinished = true
+                        throw IllegalStateException("清理失败")
+                    }
+                    override fun onMessage(message: String) = emptyList<AccessoryAction>()
+                }
+            },
+            SecureRandom(),
+        ) { carInfo }
+        s.feed(bytes(handshake(true)))
+        assertTrue(field(s, "generatedPin") != null)
+        s.close()
+        assertTrue(s.isFinished)
+        assertNull(field(s, "authenticator"))
+        assertNull(field(s, "generatedPin"))
+        s.close()
+        assertEquals(emptyList(), s.feed(bytes(handshake(true))))
+    }
+
     private fun field(target: Any, name: String): Any? {
         val f = target.javaClass.getDeclaredField(name)
         f.isAccessible = true

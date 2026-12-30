@@ -384,7 +384,11 @@ class NearbySession(
                 out.add(NearbyEvent.InputDiscarded("认证子通道应答里的通道号 ${r.port} 不在 1～$MAX_RFCOMM_CHANNEL", 0))
                 out.add(NearbyEvent.AuthChannelRejected(SocketMessages.STATUS_REJECTED))
             }
-            else -> out.add(NearbyEvent.AuthChannelReady(r.port, r.uuid?.takeIf { it.size == UUID_BYTES }))
+            r.uuid != null && r.uuid.size != UUID_BYTES -> {
+                out.add(NearbyEvent.InputDiscarded("认证子通道应答里的 uuid 不是 $UUID_BYTES 字节", 0))
+                out.add(NearbyEvent.AuthChannelRejected(SocketMessages.STATUS_REJECTED))
+            }
+            else -> out.add(NearbyEvent.AuthChannelReady(r.port, r.uuid))
         }
     }
 
@@ -403,7 +407,7 @@ class NearbySession(
             out.add(NearbyEvent.SocketRequested(outerType, channel, req.businessId, req.tag, req.protocol, req.uuid))
         } else {
             out.addAll(respond(outerType, SocketMessages.STATUS_REJECTED, 0, channel, req.businessId, req.tag, 0))
-            val tagText = String(req.tag, Charsets.UTF_8)
+            val tagText = sanitizeTag(req.tag)
             out.add(NearbyEvent.SocketRequestRejected(channel, req.businessId, tagText, refusal))
         }
     }

@@ -68,8 +68,8 @@ sealed class NearbyEvent : NearbyAction {
     ) : NearbyEvent() {
         private val uuidBytes = uuid?.copyOf()
 
-        /** 业务标签，例如认证是 `hicarAuth`。 */
-        val tag: String = String(rawTag, Charsets.UTF_8)
+        /** 业务标签，例如认证是 `hicarAuth`。对端原文经可打印 ASCII 过滤与限长，只用于诊断和已知 ASCII 标签识别。 */
+        val tag: String = sanitizeTag(rawTag)
 
         /** 请求末尾可选的 uuid；没有时为 null。 */
         val uuid: ByteArray? get() = uuidBytes?.copyOf()
@@ -169,4 +169,19 @@ sealed class NearbyEvent : NearbyAction {
     class AuthChannelRejected internal constructor(val status: Int) : NearbyEvent() {
         override fun toString(): String = "AuthChannelRejected(状态=$status)"
     }
+}
+
+/** 对端 tag 的诊断文本：只留可打印 ASCII、控制字符/非 ASCII 转成 '?'，并限长，避免日志注入和刷屏。 */
+internal const val MAX_TAG_CHARS = 64
+
+internal fun sanitizeTag(rawTag: ByteArray): String {
+    val text = String(rawTag, Charsets.UTF_8)
+    val limit = minOf(text.length, MAX_TAG_CHARS)
+    val out = StringBuilder(limit + 1)
+    for (i in 0 until limit) {
+        val c = text[i]
+        out.append(if (c in ' '..'~') c else '?')
+    }
+    if (text.length > MAX_TAG_CHARS) out.append('…')
+    return out.toString()
 }

@@ -2,6 +2,7 @@ package io.github.gcbond.openhc.core.auth
 
 import io.github.gcbond.openhc.core.auth.hichain.HiChainBuild
 import io.github.gcbond.openhc.core.auth.hichain.PakeServer
+import io.github.gcbond.openhc.core.auth.hichain.StsServer
 import io.github.gcbond.openhc.core.auth.hichain.parseJsonObject
 import io.github.gcbond.openhc.core.common.MalformedMessageException
 import io.github.gcbond.openhc.core.common.toHex
@@ -147,6 +148,89 @@ class AuthenticatorHardeningTest {
         assertTrue(pake.sessionKey.all { it.toInt() == 0 }, "pake.wipe 应清零 sessionKey")
         assertTrue(pake.selfChallenge.all { it.toInt() == 0 }, "pake.wipe 应清零 selfChallenge")
         assertTrue(pake.peerChallenge.all { it.toInt() == 0 }, "pake.wipe 应清零 peerChallenge")
+    }
+
+    private fun trustedStore(): InMemoryTrustStore {
+        val serviceId = ServiceId.of(Synthetic.SERVICE)
+        val identity = LocalIdentity(serviceId, Synthetic.CAR_ID.toByteArray(Charsets.US_ASCII), ByteArray(32) { 1 })
+        val peer = TrustedPeer(serviceId, Synthetic.PHONE_ID.toByteArray(Charsets.US_ASCII), ByteArray(32) { 2 })
+        return InMemoryTrustStore(TrustStoreSnapshot(listOf(identity), listOf(peer)))
+    }
+
+    @Test
+    fun closeIsIdempotentAndClearsPakeObject() {
+        val car = KotlinAccessoryAuthenticator(carConfig(Synthetic.PIN), InMemoryTrustStore(), SequenceRandom("close-pake"))
+        assertFalse(car.isFinished)
+        val pinField = field(car, "pin") as ByteArray
+        assertTrue(pinField.any { it.toInt() != 0 }, "close 前 pin 应为非全 0")
+        val phone = TestPhone(Synthetic.SERVICE, Synthetic.PHONE_ID, Synthetic.CAR_ID, Synthetic.PIN, SequenceRandom("close-pake-phone"))
+        assertEquals(listOf(HcResult.KEY_AGREEMENT_PROCESSING), car.onMessage(phone.startPake()).resultCodes())
+        val pake = field(car, "pake") as PakeServer
+        assertTrue(pake.selfChallenge.any { it.toInt() != 0 }, "PAKE 建立后 selfChallenge 应为非全 0")
+
+        car.close()
+        assertTrue(car.isFinished)
+        assertNull(field(car, "pake"))
+        assertNull(field(car, "sts"))
+        assertEquals(false, field(car, "pakeClientBuilt"))
+        assertTrue(pinField.all { it.toInt() == 0 }, "close 应清零 pin")
+        assertTrue(pake.selfChallenge.all { it.toInt() == 0 }, "close 应清零 pake.selfChallenge")
+        assertTrue((field(pake, "salt") as ByteArray).all { it.toInt() == 0 }, "close 应清零 pake.salt")
+
+        // 幂等：再次 close 不抛异常、状态保持终态，后续消息被忽略。
+        car.close()
+        assertTrue(car.isFinished)
+        assertNull(field(car, "pake"))
+        assertNull(field(car, "sts"))
+        assertEquals(emptyList(), car.onMessage(phone.startPake()))
+    }
+
+    @Test
+    fun closeClearsAndWipesStsObject() {
+        val car = KotlinAccessoryAuthenticator(carConfig(pin = null), trustedStore(), SequenceRandom("close-sts"))
+        assertTrue(car.peerTrusted)
+        val phone = TestPhone(Synthetic.SERVICE, Synthetic.PHONE_ID, Synthetic.CAR_ID, null, SequenceRandom("close-sts-phone"))
+        assertEquals(listOf(HcResult.KEY_AGREEMENT_PROCESSING), car.onMessage(phone.startSts()).resultCodes())
+        val sts = field(car, "sts") as StsServer
+        assertTrue((field(sts, "selfEphemeralPrivate") as ByteArray).any { it.toInt() != 0 }, "STS 建立后私钥应为非全 0")
+
+        car.close()
+        assertTrue(car.isFinished)
+        assertNull(field(car, "sts"))
+        assertTrue((field(sts, "selfEphemeralPrivate") as ByteArray).all { it.toInt() == 0 }, "close 应清零 sts.selfEphemeralPrivate")
+        assertTrue((field(sts, "sessionKey") as ByteArray).all { it.toInt() == 0 }, "close 应清零 sts.sessionKey")
+        assertEquals(emptyList(), car.onMessage(phone.startSts()))
+    }
+
+    @Test
+    fun unexpectedExceptionDuringReceiveBecomesInnerError() {
+        val backing = trustedStore()
+        val serviceId = ServiceId.of(Synthetic.SERVICE)
+        var findPeerCalls = 0
+        val store = object : TrustStore {
+            override fun findLocalIdentity(id: ServiceId, authId: ByteArray) = backing.findLocalIdentity(id, authId)
+            override fun findPeer(id: ServiceId, authId: ByteArray): TrustedPeer? {
+                findPeerCalls++
+                if (findPeerCalls > 1) throw IllegalStateException("存储读失败")
+                return backing.findPeer(id, authId)
+            }
+            override fun commitPairing(identity: LocalIdentity, peer: TrustedPeer) = backing.commitPairing(identity, peer)
+        }
+        val car = KotlinAccessoryAuthenticator(carConfig(pin = null), store, SequenceRandom("inner-error-car"))
+        assertTrue(car.peerTrusted)
+        val carKey = backing.snapshot().identities.single().publicKey
+        val phoneStore = TestPhone.Store().also { it.carPublicKey = carKey }
+        val phone = TestPhone(Synthetic.SERVICE, Synthetic.PHONE_ID, Synthetic.CAR_ID, null, SequenceRandom("inner-error-phone"), phoneStore)
+
+        val startActions = car.onMessage(phone.startSts())
+        assertEquals(listOf(HcResult.KEY_AGREEMENT_PROCESSING), startActions.resultCodes())
+        val endMessage = phone.onMessage(startActions.sent().single()) ?: error("手机未生成 STS 结束请求")
+        val actions = car.onMessage(endMessage)
+
+        assertEquals(HcError.INNER_ERROR, assertIsLocalFailure(actions))
+        assertEquals(listOf(HiChainBuild.inform(HcError.INNER_ERROR.code)), actions.sent())
+        assertTrue(car.isFinished)
+        assertEquals(2, findPeerCalls, "创建时查一次，STS 结束时查一次")
     }
 
     private fun assertIsLocalFailure(actions: List<AccessoryAction>): HcError =
