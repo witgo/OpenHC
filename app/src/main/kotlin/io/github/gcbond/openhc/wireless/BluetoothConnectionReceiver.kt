@@ -15,7 +15,8 @@ import io.github.gcbond.openhc.platform.log.Log
  * 交给 [WirelessController.onPhoneBluetooth]。清单里静态登记，本应用没在运行时系统也会把它拉起来
  * （车机系统要允许本应用在后台被拉起）。
  *
- * 清单里默认不启用，只在开关开着、且没开「只用数据线连接」时启用（[sync]），免得每连一个蓝牙设备都拉起本应用。
+ * 清单里默认启用（安装后还没打开过应用时，默认设置「自动连接手机」已开着，也能被系统拉起）；
+ * 设置里关掉「自动连接手机」或打开「只用数据线连接」时由 [sync] 显式停用，免得每连一个蓝牙设备都拉起本应用。
  * 只认蓝牙设备类是「手机」的（[BluetoothTrigger.isPhone]），耳机、音箱、手表不算。
  */
 class BluetoothConnectionReceiver : BroadcastReceiver() {
@@ -46,7 +47,7 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "OpenHC-Wireless"
 
-        /** 按设置启用或显式停用清单里的这个接收器（清单默认停用，停用写 DISABLED 不写 DEFAULT）。立即生效，不影响正在运行的进程。 */
+        /** 按设置启用或显式停用清单里的这个接收器（清单默认启用，停用写 DISABLED 不写 DEFAULT）。立即生效，不影响正在运行的进程。 */
         fun sync(context: Context, enabled: Boolean) {
             val component = ComponentName(context, BluetoothConnectionReceiver::class.java)
             val state = if (enabled) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED

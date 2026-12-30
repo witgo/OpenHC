@@ -148,13 +148,14 @@
             android:foregroundServiceType="connectedDevice" />
 
         <!--
-            蓝牙连上自动连接：手机的经典蓝牙连上 / 断开车机时，由系统广播叫醒本应用。默认不启用，设置里打开
-            「蓝牙连上自动连接」（且没开「只用数据线连接」）时才启用，免得连别的蓝牙设备也把本应用拉起来。
+            蓝牙连上自动连接：手机的经典蓝牙连上 / 断开车机时，由系统广播叫醒本应用。清单里默认启用（安装后
+            还没打开过应用时也能按默认设置被系统拉起）；设置里关掉「自动连接手机」或打开「只用数据线连接」后
+            由 BluetoothConnectionReceiver.sync 显式停用，免得连别的蓝牙设备也把本应用拉起来。
             这两个广播只有系统能发，所以导出也无妨（不导出的话系统蓝牙进程发的广播收不到）。
         -->
         <receiver
             android:name=".wireless.BluetoothConnectionReceiver"
-            android:enabled="false"
+            android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
