@@ -15,6 +15,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -27,6 +29,8 @@ class SocketRunnerTest {
         val calls: MutableList<String> = Collections.synchronizedList(ArrayList())
         val threads: MutableSet<String> = Collections.synchronizedSet(HashSet())
         @Volatile var ended = false
+        @Volatile var tickAt: Long? = null
+        var onTickOutput: (Long) -> List<SessionOutput> = { emptyList() }
         var onStart: () -> List<SessionOutput> = { emptyList() }
         var onListen: (Int, Int) -> List<SessionOutput> = { _, _ -> emptyList() }
         var onAccept: (Int, String) -> List<SessionOutput> = { _, _ -> emptyList() }
@@ -49,7 +53,7 @@ class SocketRunnerTest {
             return out
         }
 
-        override val nextTickAtMillis: Long? get() = null
+        override val nextTickAtMillis: Long? get() = tickAt
         override val isEnded: Boolean get() = ended
         override fun start(nowMillis: Long) = record("start") { onStart() }
         override fun onListening(id: Int, port: Int, nowMillis: Long) = record("listening $id") { onListen(id, port) }
@@ -61,7 +65,7 @@ class SocketRunnerTest {
             record("datagram $id ${data.text(offset, length)}") { onPacket(id, data.copyOfRange(offset, offset + length)) }
         override fun onClosed(id: Int, nowMillis: Long) = record("closed $id") { onEof(id) }
         override fun onIoError(id: Int, message: String, nowMillis: Long) = record("error $id") { onError(id, message) }
-        override fun onTick(nowMillis: Long) = record("tick") { emptyList() }
+        override fun onTick(nowMillis: Long) = record("tick") { onTickOutput(nowMillis) }
         override fun stop(nowMillis: Long) = record("stop") { onStop() }
     }
 
@@ -177,7 +181,11 @@ class SocketRunnerTest {
             val runner = runner(session, SocketRunner.Options(threadName = prefix, onThreadStart = { started += it; error("钩子出错也不影响") }))
             phone.accept().use { }
             assertTrue(runner.awaitTermination(5_000))
-            assertEquals(listOf<SessionChannel?>(null, SessionChannel.VIDEO), started.toList())
+            val reported = started.toList()
+            assertNull(reported.first(), "协议线程报告 null")
+            assertEquals(1, reported.count { it == null }, "协议线程只报告一次：$reported")
+            assertEquals(2, reported.count { it == SessionChannel.VIDEO }, "连接的读线程和写线程各报告一次：$reported")
+            assertEquals(3, reported.size, "每条连接的读写线程都报告：$reported")
             assertNull(runner.failure)
         }
     }
@@ -480,6 +488,150 @@ class SocketRunnerTest {
         val runner = SocketRunner(ScriptedSession(), { }, SocketRunner.Options(threadName = prefix))
         runner.close()
         assertTrue(runner.isTerminated)
+    }
+
+    /**
+     * 对端不读时协议线程不会被写阻塞：把写队列和发送缓冲塞满，协议线程仍能执行 submit、onTick，
+     * stop 后也能在超时内结束，写队列满通过 onIoError 报告。
+     */
+    @Test
+    fun protocolThreadKeepsHandlingInputWhenPeerStopsReading() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { phone ->
+            val session = ScriptedSession()
+            val connected = CountDownLatch(1)
+            val ticked = CountDownLatch(1)
+            val errors: MutableList<String> = Collections.synchronizedList(ArrayList())
+            session.onStart = { listOf(SessionAction.Connect(1, SessionChannel.VIDEO, "127.0.0.1", phone.localPort)) }
+            session.onConnect = { connected.countDown(); emptyList() }
+            session.onError = { _, message -> errors += message; emptyList() }
+            session.onTickOutput = {
+                session.tickAt = null
+                ticked.countDown()
+                emptyList()
+            }
+            val runner = runner(
+                session,
+                SocketRunner.Options(threadName = prefix, writeQueueCapacity = 4, stopGraceMillis = 1_000),
+            )
+            phone.accept().use { _ ->
+                assertTrue(connected.await(5, TimeUnit.SECONDS), "连接未建立")
+                // 对端只接受不读；连续写 64MB（复用一个 1MB 数组），足以塞满写队列和发送缓冲，不依赖具体缓冲区大小。
+                val chunk = ByteArray(1024 * 1024)
+                runner.submit { List(64) { SessionAction.Write(1, chunk) } }
+                val submitted = CountDownLatch(1)
+                runner.submit { submitted.countDown(); emptyList() }
+                assertTrue(submitted.await(5, TimeUnit.SECONDS), "写被阻塞时协议线程没有处理后续 submit")
+                runner.submit { session.tickAt = 0; emptyList() }
+                assertTrue(ticked.await(5, TimeUnit.SECONDS), "写被阻塞时协议线程没有执行 onTick")
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (errors.none { it.startsWith("写队列已满") } && System.nanoTime() < deadline) Thread.sleep(10)
+                assertTrue(errors.any { it.startsWith("写队列已满") }, "写队列满应通过 onIoError 报告：$errors")
+                val began = System.nanoTime()
+                runner.stop()
+                assertTrue(runner.awaitTermination(2_000), "stop 后执行器没有按时结束")
+                assertTrue(runner.isTerminated)
+                assertTrue(System.nanoTime() - began < TimeUnit.SECONDS.toNanos(5))
+                assertNull(runner.failure)
+            }
+        }
+    }
+
+    /**
+     * 协议线程回调抛异常：runner.failure 记下异常，尽量执行 session.stop 的清理动作，
+     * 会话未 ended 时补发 SESSION 诊断和唯一一次 Ended(InternalError)，并关闭资源、退出线程。
+     */
+    @Test
+    fun protocolCallbackFailureReportsInternalErrorAndClosesResources() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { phone ->
+            val session = ScriptedSession()
+            session.onStart = { listOf(SessionAction.Connect(1, SessionChannel.VIDEO, "127.0.0.1", phone.localPort)) }
+            session.onConnect = { throw IllegalStateException("缺陷") }
+            // stop 只输出关闭动作、不输出 Ended，用来验证清理路径被调用以及内部错误收尾
+            session.onStop = { listOf(SessionAction.Close(1)) }
+            val runner = runner(session)
+            phone.accept().use { peer ->
+                peer.soTimeout = 5_000
+                assertTrue(runner.awaitTermination(5_000))
+                val read = try {
+                    peer.getInputStream().read()
+                } catch (e: java.net.SocketException) {
+                    -1
+                }
+                assertEquals(-1, read, "失败收尾时连接被关闭")
+            }
+            assertNotNull(runner.failure)
+            assertTrue(runner.isTerminated)
+            assertEquals(listOf("start", "connected 1", "stop"), session.calls)
+            val diagnostics = events.filterIsInstance<SessionEvent.Diagnostic>()
+            assertEquals(1, diagnostics.size, events.toString())
+            assertEquals(SessionLayer.SESSION, diagnostics.single().layer)
+            assertTrue(diagnostics.single().message.contains("IllegalStateException"), diagnostics.single().message)
+            val ended = events.filterIsInstance<SessionEvent.Ended>()
+            assertEquals(1, ended.size, events.toString())
+            assertIs<EndReason.InternalError>(ended.single().reason)
+        }
+    }
+
+    /**
+     * 正常关闭先排空写队列再关 socket：Write 后紧跟 Close，对端能读到之前排队的全部字节，然后读到结束。
+     */
+    @Test
+    fun gracefulCloseDrainsQueuedWritesBeforeClosingSocket() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { phone ->
+            val session = ScriptedSession()
+            val connected = CountDownLatch(1)
+            val chunk = ByteArray(4 * 1024) { (it % 251).toByte() }
+            val chunkCount = 64
+            session.onStart = { listOf(SessionAction.Connect(1, SessionChannel.VIDEO, "127.0.0.1", phone.localPort)) }
+            session.onConnect = { connected.countDown(); emptyList() }
+            session.onStop = {
+                val outputs = ArrayList<SessionOutput>()
+                repeat(chunkCount) { outputs += SessionAction.Write(1, chunk) }
+                outputs += SessionAction.Close(1)
+                outputs += SessionEvent.Ended(EndReason.LocalStop)
+                outputs
+            }
+            val runner = runner(
+                session,
+                SocketRunner.Options(
+                    threadName = prefix,
+                    writeQueueCapacity = chunkCount + 8,
+                    stopGraceMillis = 3_000,
+                ),
+            )
+            phone.accept().use { peer ->
+                assertTrue(connected.await(5, TimeUnit.SECONDS), "连接未建立")
+                val received = ByteArrayOutputStream()
+                val reader = Thread {
+                    try {
+                        val input = peer.getInputStream()
+                        val buffer = ByteArray(8 * 1024)
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            received.write(buffer, 0, n)
+                        }
+                    } catch (e: java.io.IOException) {
+                        // 连接被强制关闭时按已读到的内容断言
+                    }
+                }
+                reader.isDaemon = true
+                reader.start()
+                runner.close()
+                reader.join(5_000)
+                assertFalse(reader.isAlive, "对端应读到连接结束")
+                val bytes = received.toByteArray()
+                assertEquals(chunkCount * chunk.size, bytes.size, "排队写入应在关闭前全部发出")
+                var mismatch = -1
+                for (i in bytes.indices) {
+                    if (mismatch < 0 && bytes[i] != chunk[i % chunk.size]) mismatch = i
+                }
+                assertEquals(-1, mismatch, "第 $mismatch 字节内容不对")
+            }
+            assertTrue(runner.isTerminated)
+            assertNull(runner.failure)
+            assertEquals(listOf("start", "connected 1", "stop"), session.calls)
+        }
     }
 
     private companion object {

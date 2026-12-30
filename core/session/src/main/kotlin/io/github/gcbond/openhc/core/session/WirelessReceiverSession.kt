@@ -166,10 +166,20 @@ class WirelessReceiverSession internal constructor(
     val nextTickAtMillis: Long?
         get() {
             if (ended) return null
-            val handshake = nearby?.takeIf { control?.state == State.OPEN }?.nextTickAtMillis
-            return listOfNotNull(
-                handshake, reconnectDeadline, authAcceptDeadline, authDeadline, networkDeadline, joinDeadline, wired?.nextTickAtMillis,
-            ).minOrNull()
+            var best: Long? = nearby?.takeIf { control?.state == State.OPEN }?.nextTickAtMillis
+            fun consider(t: Long?) {
+                if (t != null) {
+                    val current = best
+                    if (current == null || t < current) best = t
+                }
+            }
+            consider(reconnectDeadline)
+            consider(authAcceptDeadline)
+            consider(authDeadline)
+            consider(networkDeadline)
+            consider(joinDeadline)
+            consider(wired?.nextTickAtMillis)
+            return best
         }
 
     /** WiFi 阶段内嵌的有线编排器已经交给视频回调的帧数。 */

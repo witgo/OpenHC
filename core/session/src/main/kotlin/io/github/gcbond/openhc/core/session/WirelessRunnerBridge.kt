@@ -37,6 +37,8 @@ class WirelessRunnerBridge(
     /** 还没交出的输出，按会话给出的顺序。 */
     private val backlog = ArrayDeque<WirelessOutput>()
     private var drainScheduled = false
+    private var lastNowMillis = 0L
+    private var platformFailureHandled = false
 
     /** 接上执行器，在 `runner.start()` 之前调用。 */
     fun attach(runner: SocketRunner) {
@@ -53,32 +55,61 @@ class WirelessRunnerBridge(
     /** 会话结束、而且最后一批输出都交出去了，执行器才收工。 */
     override val isEnded: Boolean get() = session.isEnded && backlog.isEmpty() && !drainScheduled
 
-    override fun start(nowMillis: Long) = route(begin(nowMillis))
+    override fun start(nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(begin(nowMillis))
+    }
 
-    override fun onListening(id: Int, port: Int, nowMillis: Long) = route(session.onListening(id, port, nowMillis))
+    override fun onListening(id: Int, port: Int, nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(session.onListening(id, port, nowMillis))
+    }
 
-    override fun onAccepted(id: Int, remoteHost: String, nowMillis: Long) =
-        route(session.onAccepted(id, remoteHost, nowMillis))
+    override fun onAccepted(id: Int, remoteHost: String, nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(session.onAccepted(id, remoteHost, nowMillis))
+    }
 
-    override fun onConnected(id: Int, nowMillis: Long) = route(session.onConnected(id, nowMillis))
+    override fun onConnected(id: Int, nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(session.onConnected(id, nowMillis))
+    }
 
-    override fun onData(id: Int, data: ByteArray, offset: Int, length: Int, nowMillis: Long) =
-        route(session.onData(id, data, offset, length, nowMillis))
+    override fun onData(id: Int, data: ByteArray, offset: Int, length: Int, nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(session.onData(id, data, offset, length, nowMillis))
+    }
 
-    override fun onDatagram(id: Int, data: ByteArray, offset: Int, length: Int, nowMillis: Long) =
-        route(session.onDatagram(id, data, offset, length, nowMillis))
+    override fun onDatagram(id: Int, data: ByteArray, offset: Int, length: Int, nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(session.onDatagram(id, data, offset, length, nowMillis))
+    }
 
-    override fun onClosed(id: Int, nowMillis: Long) = route(session.onClosed(id, nowMillis))
+    override fun onClosed(id: Int, nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(session.onClosed(id, nowMillis))
+    }
 
-    override fun onIoError(id: Int, message: String, nowMillis: Long) = route(session.onIoError(id, message, nowMillis))
+    override fun onIoError(id: Int, message: String, nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(session.onIoError(id, message, nowMillis))
+    }
 
-    override fun onTick(nowMillis: Long) = route(session.onTick(nowMillis))
+    override fun onTick(nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(session.onTick(nowMillis))
+    }
 
-    override fun stop(nowMillis: Long) = route(session.stop(nowMillis))
+    override fun stop(nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(session.stop(nowMillis))
+    }
 
     /** 平台建好了网络，见 [WirelessReceiverSession.onWifiNetworkReady]。 */
-    fun onWifiNetworkReady(id: Int, network: WifiNetwork, nowMillis: Long): List<SessionOutput> =
-        route(session.onWifiNetworkReady(id, network, nowMillis))
+    fun onWifiNetworkReady(id: Int, network: WifiNetwork, nowMillis: Long): List<SessionOutput> {
+        lastNowMillis = nowMillis
+        return route(session.onWifiNetworkReady(id, network, nowMillis))
+    }
 
     /** 发触摸或按键，见 [WirelessReceiverSession.sendInput]；在协议线程上调用，例如 `runner.submit { bridge.sendInput(input) }`。 */
     fun sendInput(input: HiSightInput): List<SessionOutput> = route(session.sendInput(input))
@@ -110,7 +141,20 @@ class WirelessRunnerBridge(
             val head = backlog.peekFirst() ?: return emptyList()
             if (head is WirelessOutput.Common) break
             backlog.removeFirst()
-            platform(head)
+            try {
+                platform(head)
+            } catch (t: Throwable) {
+                if (!platformFailureHandled) {
+                    platformFailureHandled = true
+                    backlog.clear()
+                    val cleanup = try {
+                        session.stop(lastNowMillis)
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    backlog.addAll(cleanup)
+                }
+            }
         }
         val common = ArrayList<SessionOutput>()
         while (true) {

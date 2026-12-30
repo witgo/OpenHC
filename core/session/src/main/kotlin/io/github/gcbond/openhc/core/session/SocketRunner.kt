@@ -39,7 +39,7 @@ class SocketRunner(
     /** 会话事件，在协议线程上回调；回调里不要阻塞太久，抛出的异常只记日志。 */
     private val events: (SessionEvent) -> Unit,
     private val options: Options = Options(),
-) : Closeable {
+) : SessionHost {
 
     class Options(
         /** 主动连接的超时（毫秒）。 */
@@ -49,6 +49,10 @@ class SocketRunner(
         /** 每条连接轮流使用的读缓冲块数。 */
         val buffersPerConnection: Int = 2,
         val listenBacklog: Int = 4,
+        /** 协议线程消息队列容量；满了以后生产者等待（有界反压）。 */
+        val inputQueueCapacity: Int = 8_192,
+        /** 每条连接写队列容量（块）；满了按写失败处理，不阻塞协议线程。 */
+        val writeQueueCapacity: Int = 256,
         /** [close] 等会话正常收尾的时间，以及收尾后等各线程退出的时间（毫秒）。 */
         val stopGraceMillis: Long = 3_000,
         /** 线程名前缀。 */
@@ -66,6 +70,8 @@ class SocketRunner(
             require(readBufferBytes >= 1024) { "readBufferBytes 至少 1024" }
             require(buffersPerConnection >= 1) { "buffersPerConnection 至少 1" }
             require(listenBacklog >= 1) { "listenBacklog 至少 1" }
+            require(inputQueueCapacity >= 1) { "inputQueueCapacity 至少 1" }
+            require(writeQueueCapacity >= 1) { "writeQueueCapacity 至少 1" }
             require(stopGraceMillis > 0) { "stopGraceMillis 必须为正" }
         }
     }
@@ -79,6 +85,12 @@ class SocketRunner(
         class Failed(val id: Int, val message: String) : Input()
         class Task(val block: (Long) -> List<SessionOutput>) : Input()
         object Stop : Input()
+    }
+
+    /** 一条连接写队列里的元素：普通字节块或正常关闭标记。 */
+    private sealed class Outbound {
+        class Bytes(val bytes: ByteArray) : Outbound()
+        object Close : Outbound()
     }
 
     /** 一条连接的读缓冲：固定几块轮流用。 */
@@ -107,13 +119,17 @@ class SocketRunner(
         }
     }
 
-    private abstract class Resource(val id: Int) {
+    private abstract class Resource(override val id: Int) : SessionResource {
         /** 先置位再关 socket：读线程据此知道异常是本机关闭造成的，不再上报。 */
         val closed = AtomicBoolean(false)
 
-        fun close() {
+        override val isClosed: Boolean get() = closed.get()
+
+        override fun close() {
             if (closed.compareAndSet(false, true)) closeSocket()
         }
+
+        override fun gracefulClose() = close()
 
         protected abstract fun closeSocket()
     }
@@ -122,9 +138,32 @@ class SocketRunner(
         override fun closeSocket() = closeQuietly(server)
     }
 
-    private class ConnectionResource(id: Int, val socket: Socket, buffers: Int, size: Int) : Resource(id) {
+    private class ConnectionResource(
+        id: Int,
+        val channel: SessionChannel,
+        val socket: Socket,
+        buffers: Int,
+        size: Int,
+        writeQueueCapacity: Int,
+    ) : Resource(id) {
         val pool = BufferPool(buffers, size)
-        override fun closeSocket() = closeQuietly(socket)
+        val writeQueue = ArrayBlockingQueue<Outbound>(writeQueueCapacity)
+
+        @Volatile
+        var writerStarted = false
+        @Volatile
+        var graceful = false
+
+        override fun closeSocket() {
+            writeQueue.offer(Outbound.Close)
+            closeQuietly(socket)
+        }
+
+        override fun gracefulClose() {
+            if (closed.get()) return
+            graceful = true
+            if (!writeQueue.offer(Outbound.Close)) close()
+        }
     }
 
     private class UdpResource(id: Int, val socket: DatagramSocket, buffers: Int, size: Int) : Resource(id) {
@@ -132,13 +171,22 @@ class SocketRunner(
         override fun closeSocket() = closeQuietly(socket)
     }
 
-    private val queue = LinkedBlockingQueue<Input>()
+    private val queue = ArrayBlockingQueue<Input>(options.inputQueueCapacity)
+
+    /** 协议线程还在接收外部输入；收尾后置 false，避免生产者无限等待有界队列。 */
+    @Volatile
+    private var acceptingInputs = true
+
+    /** 收到停止请求；即使有界队列满未能投进 Input.Stop，协议线程也会看到。 */
+    private val stopRequested = AtomicBoolean(false)
+    private var stopHandled = false
 
     /** 同步动作的结果（监听开好、写失败等），在当前这批动作执行完后、处理下一个外部输入之前交给会话。只在协议线程上用。 */
     private val immediate = java.util.ArrayDeque<() -> List<SessionOutput>>()
 
     private val lock = Any()
     private val resources = LinkedHashMap<Int, Resource>()
+    private val closingConnections = ArrayList<ConnectionResource>()
     private val threads = ArrayList<Thread>()
     private var closingAll = false
     private var started = false
@@ -153,13 +201,13 @@ class SocketRunner(
 
     /** 协议线程因意外异常结束时的异常（会话自己的错误不算，那些以 [SessionEvent.Ended] 结束）。 */
     @Volatile
-    var failure: Throwable? = null
+    override var failure: Throwable? = null
         private set
 
-    val isTerminated: Boolean get() = terminated.count == 0L && loopThread?.isAlive != true
+    override val isTerminated: Boolean get() = terminated.count == 0L && loopThread?.isAlive != true
 
     /** 启动协议线程；会话的 [SessionLogic.start] 在协议线程上调用。只能调用一次。 */
-    fun start() {
+    override fun start() {
         synchronized(lock) {
             check(!started) { "start 只能调用一次" }
             started = true
@@ -174,17 +222,18 @@ class SocketRunner(
     }
 
     /** 请求本机结束会话（会话按协议收尾）。不阻塞，可以从任何线程调用、重复调用。 */
-    fun stop() {
-        queue.add(Input.Stop)
+    override fun stop() {
+        stopRequested.set(true)
+        queue.offer(Input.Stop)
     }
 
     /** 在协议线程上执行 [task]（例如 `session.sendInput(…)`），执行它返回的动作。参数是当前单调时钟毫秒。 */
-    fun submit(task: (Long) -> List<SessionOutput>) {
-        queue.add(Input.Task(task))
+    override fun submit(task: (Long) -> List<SessionOutput>) {
+        post(Input.Task(task))
     }
 
     /** 等协议线程结束（全部资源已关闭、全部线程已退出）。 */
-    fun awaitTermination(timeoutMillis: Long): Boolean {
+    override fun awaitTermination(timeoutMillis: Long): Boolean {
         if (timeoutMillis <= 0) return isTerminated
         val start = System.nanoTime()
         if (!terminated.await(timeoutMillis, TimeUnit.MILLISECONDS)) return false
@@ -212,9 +261,9 @@ class SocketRunner(
         if (awaitTermination(options.stopGraceMillis)) return
         options.log("会话没有按时结束，强制关闭全部连接")
         abandoned = true
-        val all = synchronized(lock) { resources.values.toList() }
-        for (resource in all) resource.close()
-        queue.add(Input.Stop)
+        acceptingInputs = false
+        forceCloseAll()
+        queue.offer(Input.Stop)
         if (!awaitTermination(options.stopGraceMillis)) options.log("强制关闭后协议线程仍未结束")
     }
 
@@ -225,9 +274,21 @@ class SocketRunner(
             execute(session.start(now()))
             drainImmediate()
             while (!session.isEnded && !abandoned) {
+                if (stopRequested.get() && !stopHandled) {
+                    stopHandled = true
+                    execute(session.stop(now()))
+                    drainImmediate()
+                    continue
+                }
                 val input = queue.poll(waitMillis(), TimeUnit.MILLISECONDS)
                 if (abandoned) break
-                if (input != null) dispatch(input)
+                if (input != null) {
+                    if (input === Input.Stop) {
+                        if (stopHandled) continue
+                        stopHandled = true
+                    }
+                    dispatch(input)
+                }
                 drainImmediate()
                 val due = session.nextTickAtMillis
                 if (!session.isEnded && due != null) {
@@ -241,10 +302,30 @@ class SocketRunner(
         } catch (t: Throwable) {
             failure = t
             options.log("协议线程意外结束：${describe(t)}")
+            finishAfterFailure(t)
         } finally {
-            closeEverything()
+            acceptingInputs = false
+            closeOpenResources()
             joinThreads()
+            forceCloseAll()
+            joinThreads(SHUTDOWN_JOIN_MILLIS)
             terminated.countDown()
+        }
+    }
+
+    /** 协议线程遇到未预期异常时，尽量让会话走正常收尾并保证消费者收到 Ended。 */
+    private fun finishAfterFailure(t: Throwable) {
+        if (!session.isEnded) {
+            try {
+                execute(session.stop(now()))
+                drainImmediate()
+            } catch (e: Throwable) {
+                options.log("失败收尾时又出错：${describe(e)}")
+            }
+        }
+        if (!session.isEnded) {
+            deliver(SessionEvent.Diagnostic(SessionLayer.SESSION, "协议线程内部错误：${describe(t)}"))
+            deliver(SessionEvent.Ended(EndReason.InternalError(describe(t))))
         }
     }
 
@@ -337,7 +418,14 @@ class SocketRunner(
 
     private fun connect(action: SessionAction.Connect) {
         val socket = Socket()
-        val connection = ConnectionResource(action.id, socket, options.buffersPerConnection, options.readBufferBytes)
+        val connection = ConnectionResource(
+            action.id,
+            action.channel,
+            socket,
+            options.buffersPerConnection,
+            options.readBufferBytes,
+            options.writeQueueCapacity,
+        )
         val thread = newThread(action.channel, action.id) {
             try {
                 socket.connect(InetSocketAddress(InetAddress.getByName(action.host), action.port), options.connectTimeoutMillis)
@@ -348,6 +436,7 @@ class SocketRunner(
                 return@newThread
             }
             noDelay(socket)
+            ensureWriter(connection)
             post(Input.Connected(action.id))
             readLoop(connection)
         }
@@ -380,7 +469,14 @@ class SocketRunner(
             immediate.add { session.onIoError(action.id, message, now()) }
             return
         }
-        val connection = ConnectionResource(action.id, socket, options.buffersPerConnection, options.readBufferBytes)
+        val connection = ConnectionResource(
+            action.id,
+            action.channel,
+            socket,
+            options.buffersPerConnection,
+            options.readBufferBytes,
+            options.writeQueueCapacity,
+        )
         if (!register(connection, null)) {
             closeQuietly(socket)
             return
@@ -401,6 +497,7 @@ class SocketRunner(
                 }
                 return@newThread
             }
+            ensureWriter(connection)
             post(Input.Connected(action.id))
             readLoop(connection)
         }
@@ -413,13 +510,47 @@ class SocketRunner(
 
     private fun write(action: SessionAction.Write) {
         val connection = lookup(action.id) as? ConnectionResource ?: return
+        if (connection.closed.get()) return
+        ensureWriter(connection)
+        if (!connection.writeQueue.offer(Outbound.Bytes(action.bytes))) {
+            val message = "写队列已满，丢弃 ${action.bytes.size} 字节并关闭连接"
+            options.log(message)
+            connection.close()
+            post(Input.Failed(action.id, message))
+        }
+    }
+
+    /** 为连接启动唯一的写线程；写线程从有界队列取字节，协议线程不再直接写 socket。 */
+    private fun ensureWriter(connection: ConnectionResource) {
+        val thread = synchronized(lock) {
+            if (closingAll || connection.closed.get() || connection.writerStarted) return
+            connection.writerStarted = true
+            newThread(connection.channel, connection.id) { writerLoop(connection) }.also { threads += it }
+        }
+        thread.start()
+    }
+
+    private fun writerLoop(connection: ConnectionResource) {
         try {
-            connection.socket.getOutputStream().write(action.bytes)
-        } catch (e: IOException) {
-            if (!connection.closed.get()) {
-                val message = "写 ${action.bytes.size} 字节失败：${describe(e)}"
-                immediate.add { session.onIoError(action.id, message, now()) }
+            val output = connection.socket.getOutputStream()
+            while (!connection.closed.get()) {
+                val item = connection.writeQueue.poll(WRITER_POLL_MILLIS, TimeUnit.MILLISECONDS) ?: continue
+                when (item) {
+                    is Outbound.Bytes -> {
+                        if (connection.closed.get()) break
+                        output.write(item.bytes)
+                    }
+                    Outbound.Close -> break
+                }
             }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: IOException) {
+            if (!connection.closed.get() && !connection.graceful) {
+                post(Input.Failed(connection.id, "写失败：${describe(e)}"))
+            }
+        } finally {
+            connection.close()
         }
     }
 
@@ -490,11 +621,14 @@ class SocketRunner(
 
     private fun closeResource(id: Int) {
         val resource = synchronized(lock) { resources.remove(id) } ?: return
-        resource.close()
+        if (resource is ConnectionResource) {
+            synchronized(lock) { closingConnections += resource }
+        }
+        resource.gracefulClose()
     }
 
-    /** 协议线程退出前：把还没关的资源按创建的反序关掉，之后不再接受新资源。 */
-    private fun closeEverything() {
+    /** 协议线程退出前：把还没关的活跃资源按创建的反序关掉，并拒绝再登记新资源。 */
+    private fun closeOpenResources() {
         val remaining = synchronized(lock) {
             closingAll = true
             resources.values.toList().also { resources.clear() }
@@ -502,9 +636,21 @@ class SocketRunner(
         for (resource in remaining.asReversed()) resource.close()
     }
 
-    private fun joinThreads() {
+    /** 强制关闭剩余资源以及正在优雅排空写队列的连接（超时兜底时使用）。 */
+    private fun forceCloseAll() {
+        val all = synchronized(lock) {
+            val list = ArrayList<Resource>(resources.values)
+            resources.clear()
+            list += closingConnections
+            closingConnections.clear()
+            list
+        }
+        for (resource in all.asReversed()) resource.close()
+    }
+
+    private fun joinThreads(timeoutMillis: Long = options.stopGraceMillis) {
         val all = synchronized(lock) { threads.toList() }
-        val deadline = now() + options.stopGraceMillis
+        val deadline = now() + timeoutMillis
         for (thread in all) {
             val left = deadline - now()
             if (left > 0) {
@@ -539,11 +685,19 @@ class SocketRunner(
             return
         }
         noDelay(socket)
-        val connection = ConnectionResource(action.acceptId, socket, options.buffersPerConnection, options.readBufferBytes)
+        val connection = ConnectionResource(
+            action.acceptId,
+            action.channel,
+            socket,
+            options.buffersPerConnection,
+            options.readBufferBytes,
+            options.writeQueueCapacity,
+        )
         if (!register(connection, null)) {
             closeQuietly(socket)
             return
         }
+        ensureWriter(connection)
         rejectExtraConnections(listener, action)
         val address = socket.inetAddress
         val remote = (address as? Inet4Address)?.hostAddress ?: address?.hostAddress ?: ""
@@ -626,7 +780,25 @@ class SocketRunner(
     // ---------------- 工具 ----------------
 
     private fun post(input: Input) {
-        queue.add(input)
+        while (acceptingInputs && !abandoned) {
+            try {
+                if (queue.offer(input, 100, TimeUnit.MILLISECONDS)) return
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                releaseInput(input)
+                return
+            }
+        }
+        releaseInput(input)
+    }
+
+    /** 输入没能交进协议线程时，归还它持有的读缓冲，避免资源等待。 */
+    private fun releaseInput(input: Input) {
+        when (input) {
+            is Input.Data -> input.pool.give(input.buffer)
+            is Input.Datagram -> input.pool.give(input.buffer)
+            else -> Unit
+        }
     }
 
     private fun lookup(id: Int): Resource? = synchronized(lock) { resources[id] }
@@ -662,6 +834,12 @@ class SocketRunner(
 
         /** 读线程等空闲缓冲时，每隔多久检查一次资源是否已关闭。 */
         const val POOL_WAIT_MILLIS = 200L
+
+        /** 写线程等写队列时，每隔多久检查一次连接是否已关闭。 */
+        const val WRITER_POLL_MILLIS = 100L
+
+        /** 强制关闭后给线程收尾的等待时间（毫秒）。 */
+        const val SHUTDOWN_JOIN_MILLIS = 500L
 
         /** 一个监听上被关掉的多余连接，最多记几条日志。 */
         const val MAX_REJECT_LOGS = 3

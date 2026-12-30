@@ -101,6 +101,49 @@ class WirelessRunnerBridgeTest {
         assertTrue(x.bridge.isEnded)
     }
 
+    /**
+     * 平台回调第一次调用抛异常：桥接层不把异常抛给调用方（协议线程），而是调 session.stop 并继续把清理输出交给平台。
+     */
+    @Test
+    fun platformFailureIsContainedAndCleanupOutputsAreDelivered() {
+        val layers = FakeWirelessLayers()
+        val session = WirelessReceiverSession(WirelessSynthetic.config(), AccessUnitSink { }, layers)
+        val delivered = ArrayList<WirelessOutput>()
+        var firstAttempt: WirelessOutput? = null
+        val submitted = ArrayList<(Long) -> List<SessionOutput>>()
+        val bridge = WirelessRunnerBridge(session) { output ->
+            if (firstAttempt == null) {
+                firstAttempt = output
+                throw RuntimeException("平台第一次调用失败")
+            }
+            delivered += output
+        }
+        bridge.attach { task -> submitted += task }
+
+        val first = bridge.start(0)
+
+        assertEquals(emptyList(), first, "平台输出不交给执行器")
+        assertIs<WirelessAction.ListenRfcomm>(firstAttempt, "第一次交给平台的是开蓝牙控制监听")
+        assertEquals(
+            listOf(
+                WirelessAction.RfcommClose::class,
+                WirelessAction.RfcommClose::class,
+                WirelessEvent.Ended::class,
+            ),
+            delivered.map { it::class },
+            "清理输出继续交给平台",
+        )
+        assertEquals(
+            setOf(1, 2),
+            delivered.filterIsInstance<WirelessAction.RfcommClose>().map { it.id }.toSet(),
+            "监听和它的待接受连接都被关掉",
+        )
+        assertIs<WirelessEvent.Ended>(delivered.last())
+        assertTrue(session.isEnded)
+        assertTrue(bridge.isEnded)
+        assertTrue(submitted.isEmpty(), "清理输出全部是平台输出，不需要再排任务")
+    }
+
     @Test
     fun runsOnSocketRunnerOverLoopback() {
         val layers = FakeWirelessLayers()
