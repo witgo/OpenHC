@@ -31,6 +31,11 @@ def find_apk():
 
 def find_apksigner():
     roots = [os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT")]
+    local_props = ROOT / "local.properties"
+    if local_props.is_file():
+        for line in local_props.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip().startswith("sdk.dir="):
+                roots.append(line.split("=", 1)[1].strip())
     for root in roots:
         if not root:
             continue
@@ -58,8 +63,9 @@ def check_apk(apk, require_signature, require_identity):
         if IDENTITY_ENTRY in names:
             try:
                 identity = json.loads(zf.read(IDENTITY_ENTRY).decode("utf-8"))
+                host = identity.get("host") if isinstance(identity.get("host"), dict) else identity
                 for key in ("modelId", "subModelId", "brand", "deviceName"):
-                    if not str(identity.get(key, "")).strip():
+                    if not str(host.get(key, "")).strip():
                         problems.append("identity 缺少字段 %s" % key)
             except (UnicodeDecodeError, ValueError) as e:
                 problems.append("identity JSON 无法解析：%s" % e)
@@ -74,9 +80,15 @@ def check_apk(apk, require_signature, require_identity):
             if require_signature:
                 problems.append("找不到 apksigner，无法验证签名")
         else:
+            env = dict(os.environ)
+            java_home = env.get("JAVA_HOME")
+            if java_home:
+                java_bin = Path(java_home) / "bin"
+                if java_bin.is_dir():
+                    env["PATH"] = str(java_bin) + os.pathsep + env.get("PATH", "")
             result = subprocess.run(
                 [str(apksigner), "verify", "--verbose", "--print-certs", str(apk)],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
             )
             if result.returncode != 0:
                 if require_signature:
