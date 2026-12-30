@@ -3,6 +3,7 @@ package io.github.gcbond.openhc.core.hisight.video
 import io.github.gcbond.openhc.core.common.MalformedMessageException
 import io.github.gcbond.openhc.core.common.toHex
 import io.github.gcbond.openhc.core.hisight.AccessUnit
+import io.github.gcbond.openhc.core.hisight.AccessUnitSink
 import io.github.gcbond.openhc.core.hisight.FixedRandom
 import io.github.gcbond.openhc.core.hisight.Vectors
 import io.github.gcbond.openhc.core.hisight.VideoGap
@@ -135,11 +136,11 @@ class VideoDepacketizerTest {
         val bytes = stream.toByteArray()
         var seen: AccessUnit? = null
         var delivered: ByteArray? = null
-        val video = VideoDepacketizer(key) { unit ->
+        val video = VideoDepacketizer(key, AccessUnitSink { unit ->
             seen = unit
             delivered = unit.copyBytes()
             assertEquals(listOf(5), unit.nalTypes().toList())
-        }
+        })
         var offset = 0
         while (offset < bytes.size) {
             val n = minOf(65536, bytes.size - offset)
@@ -196,7 +197,7 @@ class VideoDepacketizerTest {
 
     private fun run(packets: List<ByteArray>): Pair<VideoDepacketizer, List<Got>> {
         val got = ArrayList<Got>()
-        val video = VideoDepacketizer(key) { got += Got(it.nalTypes().toList(), it.firstSequence, it.gapBefore) }
+        val video = VideoDepacketizer(key, AccessUnitSink { got += Got(it.nalTypes().toList(), it.firstSequence, it.gapBefore) })
         for (p in packets) video.feed(p, 0, p.size)
         video.finish()
         return video to got
@@ -205,7 +206,7 @@ class VideoDepacketizerTest {
     @Test
     fun partialFrameIncludesSplitLengthHeaderPayloadAndPacketsWaitingForMarker() {
         var frames = 0
-        val video = VideoDepacketizer(key) { frames++ }
+        val video = VideoDepacketizer(key, AccessUnitSink { frames++ })
         val packets = frame(5, 1, 9000L)
         assertEquals(false, video.hasPartialFrame)
         for ((index, bytes) in packets.withIndex()) {
@@ -280,11 +281,55 @@ class VideoDepacketizerTest {
     }
 
     @Test
+    fun constructorRejectsInvalidLimitsAndAcceptsBounds() {
+        assertFailsWith<IllegalArgumentException> { VideoDepacketizer(key, {}, 11, 11) }
+        assertFailsWith<IllegalArgumentException> { VideoDepacketizer(key, {}, 0, 0) }
+        assertFailsWith<IllegalArgumentException> { VideoDepacketizer(key, {}, 1024, 1023) }
+        assertFailsWith<IllegalArgumentException> {
+            VideoDepacketizer(key, {}, 1024, Int.MAX_VALUE.toLong() + 1)
+        }
+        for (limit in listOf(12L, Int.MAX_VALUE.toLong())) {
+            val video = VideoDepacketizer(key, {}, limit, limit)
+            assertEquals(0L, video.framesDelivered)
+            assertTrue(!video.failed)
+        }
+    }
+
+    @Test
+    fun customPacketLimitRejectsOversizedDeclaredLength() {
+        val video = VideoDepacketizer(key, {}, 32, 32)
+        val header = byteArrayOf(0, 0, 0, 33)
+        val error = assertFailsWith<MalformedMessageException> { video.feed(header, 0, header.size) }
+        assertEquals("视频 RTP 包长 33 超过上限 32", error.message)
+        assertTrue(video.failed)
+    }
+
+    @Test
+    fun customPesLimitRejectsAccumulatedPayload() {
+        val packets = frame(5, 100, 3000, count = 3, esSize = 120)
+        val video = VideoDepacketizer(key, {}, 62, 70)
+        video.feed(packets[0], 0, packets[0].size)
+        assertEquals(0L, video.framesDelivered)
+        assertTrue(video.hasPartialFrame)
+        val error = assertFailsWith<MalformedMessageException> { video.feed(packets[1], 0, packets[1].size) }
+        assertEquals("未完成的 PES 超过上限 70", error.message)
+        assertTrue(video.failed)
+    }
+
+    @Test
+    fun feedRejectsOffsetPlusLengthOverflow() {
+        val video = VideoDepacketizer(key, {})
+        val error = assertFailsWith<IllegalArgumentException> { video.feed(ByteArray(4), 1, Int.MAX_VALUE) }
+        assertEquals("范围非法", error.message)
+        assertTrue(!video.failed, "范围检查应先于失败标记")
+    }
+
+    @Test
     fun otherErrorsAreStillFatal() {
         // 序号接着、同一帧里时间戳却变了：不是断档，照旧判失败。
         val a = frame(5, 100, 3000)
         val b = frame(5, 100, 6000)
-        val video = VideoDepacketizer(key) {}
+        val video = VideoDepacketizer(key, AccessUnitSink {})
         video.feed(a[0], 0, a[0].size)
         assertFailsWith<MalformedMessageException> { video.feed(b[1], 0, b[1].size) }
     }

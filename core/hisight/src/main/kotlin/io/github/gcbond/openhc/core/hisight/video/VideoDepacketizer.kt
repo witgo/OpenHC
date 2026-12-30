@@ -21,7 +21,16 @@ import io.github.gcbond.openhc.core.hisight.crypto.AesCtr
  * 同一 PES 内时间戳变化、连接中 SSRC 变化、包头格式不对仍直接判失败，失败后不能继续使用。
  * 序号在 64999 之后回到 0（不是 65535）。
  */
-internal class VideoDepacketizer(sessionKey: ByteArray, private val sink: AccessUnitSink) {
+internal class VideoDepacketizer(
+    sessionKey: ByteArray,
+    private val sink: AccessUnitSink,
+    private val maxPacketBytes: Long = MAX_PACKET,
+    private val maxPesBytes: Long = MAX_PES,
+) {
+    init {
+        require(maxPacketBytes in 12..Int.MAX_VALUE) { "maxPacketBytes 超出范围: $maxPacketBytes" }
+        require(maxPesBytes in maxPacketBytes..Int.MAX_VALUE) { "maxPesBytes 不能小于 maxPacketBytes" }
+    }
     private val cipher = AesCtr(sessionKey)
     private val unit = AccessUnit()
 
@@ -85,7 +94,7 @@ internal class VideoDepacketizer(sessionKey: ByteArray, private val sink: Access
     val hasPartialFrame: Boolean get() = state != STATE_LENGTH || headFill != 0 || pesLength != 0
 
     fun feed(data: ByteArray, offset: Int, length: Int) {
-        require(offset >= 0 && length >= 0 && offset + length <= data.size) { "范围非法" }
+        require(offset >= 0 && length >= 0 && offset <= data.size - length) { "范围非法" }
         if (failed) throw MalformedMessageException("视频流已经失败，不能继续使用")
         bytesReceived += length
         try {
@@ -112,8 +121,8 @@ internal class VideoDepacketizer(sessionKey: ByteArray, private val sink: Access
                     if (headFill == 4) {
                         headFill = 0
                         val length = be32(head, 0)
-                        if (length < 1 || length > MAX_PACKET) {
-                            throw MalformedMessageException("视频 RTP 包长 $length 不在 1..10MiB")
+                        if (length < 1 || length > maxPacketBytes) {
+                            throw MalformedMessageException("视频 RTP 包长 $length 超过上限 $maxPacketBytes")
                         }
                         if (length < 12) throw MalformedMessageException("视频 RTP 包不足 12 字节")
                         packetLength = length.toInt()
@@ -216,7 +225,7 @@ internal class VideoDepacketizer(sessionKey: ByteArray, private val sink: Access
         }
         if (streamSsrc >= 0 && ssrc != streamSsrc) throw MalformedMessageException("视频 RTP 的 SSRC 在连接中改变")
         if (pesLength > 0 && timestamp != pesTimestamp) throw MalformedMessageException("同一 PES 内 RTP 时间戳改变")
-        if (pesLength.toLong() + payloadLength > MAX_PES) throw MalformedMessageException("未完成的 PES 超过 10MiB")
+        if (pesLength.toLong() + payloadLength > maxPesBytes) throw MalformedMessageException("未完成的 PES 超过上限 $maxPesBytes")
         if (pesLength == 0) {
             pesFirstSequence = sequence
             pesTimestamp = timestamp
@@ -314,7 +323,7 @@ internal class VideoDepacketizer(sessionKey: ByteArray, private val sink: Access
 
     private fun grow(buffer: ByteArray, keep: Int, needed: Int): ByteArray {
         var cap = buffer.size
-        while (cap < needed) cap = minOf(cap * 2, MAX_PES.toInt())
+        while (cap < needed) cap = minOf(cap * 2, maxPesBytes.toInt())
         val out = ByteArray(cap)
         System.arraycopy(buffer, 0, out, 0, keep)
         return out

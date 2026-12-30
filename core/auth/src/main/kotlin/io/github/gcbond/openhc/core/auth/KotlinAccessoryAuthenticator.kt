@@ -66,6 +66,7 @@ class KotlinAccessoryAuthenticator(
     private val peerId = config.peerAuthId.toByteArray(Charsets.US_ASCII)
     private val pin: ByteArray? = config.pin
     private val identity: LocalIdentity
+    private val peerPublicKey: ByteArray?
     override val peerTrusted: Boolean
 
     private var state = State.INIT
@@ -82,7 +83,9 @@ class KotlinAccessoryAuthenticator(
     init {
         identity = trustStore.findLocalIdentity(serviceId, selfId)
             ?: LocalIdentity(serviceId, selfId, random.draw(Ed25519Keys.KEY_LENGTH))
-        peerTrusted = trustStore.findPeer(serviceId, peerId) != null
+        // 信任库查询一次同时得到是否已信任与对端公钥，STS 结束验证时不再重复查。
+        peerPublicKey = trustStore.findPeer(serviceId, peerId)?.publicKey
+        peerTrusted = peerPublicKey != null
     }
 
     @Throws(MalformedMessageException::class)
@@ -274,9 +277,7 @@ class KotlinAccessoryAuthenticator(
             Modular.STS -> if (nav.isRequest) {
                 if (sts == null) {
                     if (pake != null || pakeClientBuilt) throw HcFailure(HcError.REPEATED_REFERENCE)
-                    sts = StsServer(selfId, peerId, SESSION_KEY_LENGTH, identity, random) {
-                        trustStore.findPeer(serviceId, peerId)?.publicKey
-                    }
+                    sts = StsServer(selfId, peerId, SESSION_KEY_LENGTH, identity, random) { peerPublicKey }
                 }
             } else {
                 // 车机一侧没有 STS 客户端；能走到这里时 STS 服务端必然已存在，原库在此报互斥。

@@ -8,6 +8,7 @@ import io.github.gcbond.openhc.core.common.MalformedMessageException
 import io.github.gcbond.openhc.core.dmsdp.DmsdpAction
 import io.github.gcbond.openhc.core.dmsdp.DmsdpChannel
 import io.github.gcbond.openhc.core.dmsdp.DmsdpEvent
+import io.github.gcbond.openhc.core.dmsdp.DmsdpMessage
 import io.github.gcbond.openhc.core.dmsdp.IndependentLayout
 import io.github.gcbond.openhc.core.dmsdp.KeepAliveMode
 import io.github.gcbond.openhc.core.dmsdp.MirrorCommand
@@ -933,5 +934,62 @@ class ReceiverSessionTest {
         d.layers.dmsdp.onTickHandler = { listOf(DmsdpEvent.KeepAliveTimeout(KeepAliveMode.UDP)) }
         assertEquals(virtualModemEndOrder("设备会话保活超时（UDP）"), d.tick(200_000))
         assertTrue(d.session.isEnded)
+    }
+
+    // ---------------- 未处理消息诊断限频 ----------------
+
+    @Test
+    fun unhandledDiagnosticsAreThrottledPerKindAndRecover() {
+        val d = Driver()
+        d.toDeviceReady()
+        val unhandledControl = DmsdpEvent.UnhandledControlMessage(
+            DmsdpMessage("GET * DMSDP/1.0", listOf("CSeq" to "1"), ByteArray(0)),
+        )
+        val unhandledDevice = DmsdpEvent.UnhandledDeviceData(module = 1L, type = 17, data = ByteArray(0))
+        d.layers.dmsdp.onFeed = { channel, text ->
+            if (channel != DmsdpChannel.CONTROL) {
+                emptyList()
+            } else {
+                when (text) {
+                    "unhandled-control" -> listOf(unhandledControl)
+                    "unhandled-device" -> listOf(unhandledDevice)
+                    else -> emptyList()
+                }
+            }
+        }
+        fun diagnostics(text: String): List<SessionEvent.Diagnostic> {
+            val bytes = text.bytes()
+            return d.session.onData(d.idOf(SessionChannel.DMSDP_CONTROL), bytes, 0, bytes.size, d.now)
+                .filterIsInstance<SessionEvent.Diagnostic>()
+        }
+
+        val firstControl = diagnostics("unhandled-control")
+        assertEquals(1, firstControl.size, "首次同类未处理消息放行一条诊断")
+        assertEquals(SessionLayer.DMSDP, firstControl.single().layer)
+        assertEquals(
+            "UnhandledControlMessage(请求，1 个头部，正文 0 字节)",
+            firstControl.single().message,
+        )
+        assertEquals(emptyList(), diagnostics("unhandled-control"), "2 秒窗口内同类消息不再输出诊断")
+        assertEquals(emptyList(), diagnostics("unhandled-control"))
+
+        val firstDevice = diagnostics("unhandled-device")
+        assertEquals(1, firstDevice.size, "另一类未处理消息使用独立 key，窗口内照常放行")
+        assertEquals(SessionLayer.DMSDP, firstDevice.single().layer)
+        assertEquals(
+            "UnhandledDeviceData(module=1, type=17, 0 字节)",
+            firstDevice.single().message,
+        )
+        assertEquals(emptyList(), diagnostics("unhandled-device"), "2 秒窗口内同类设备数据不再输出诊断")
+
+        Thread.sleep(2_100)
+        assertEquals(
+            listOf("UnhandledControlMessage(请求，1 个头部，正文 0 字节)（此前同类未处理消息省略 2 条）"),
+            diagnostics("unhandled-control").map { it.message },
+        )
+        assertEquals(
+            listOf("UnhandledDeviceData(module=1, type=17, 0 字节)（此前同类未处理消息省略 1 条）"),
+            diagnostics("unhandled-device").map { it.message },
+        )
     }
 }

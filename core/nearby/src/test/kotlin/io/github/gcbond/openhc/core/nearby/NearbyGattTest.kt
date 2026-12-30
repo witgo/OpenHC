@@ -122,10 +122,14 @@ class NearbyGattTest {
     @Test
     fun cancelledOrOversizedPreparedWritesAreDropped() {
         val r = NearbyGattResponder(maxPreparedBytes = 4)
+        assertEquals(0, r.rejectedPreparedWriteCount())
+        assertEquals(0, r.rejectedConnectionCount())
         r.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(1, 2))
         assertNull(r.executeWrite(phone, execute = false).received)
         r.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(1, 2, 3))
         assertEquals(STATUS_PREPARE_QUEUE_FULL, r.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 3, byteArrayOf(4, 5)).reply.status)
+        assertEquals(1, r.rejectedPreparedWriteCount(), "分段写缓存超限拒绝要计数")
+        assertEquals(0, r.rejectedConnectionCount(), "分段写拒绝不计入连接拒绝")
         assertNull(r.executeWrite(phone, execute = true).received, "超限后攒的丢掉")
     }
 
@@ -137,6 +141,7 @@ class NearbyGattTest {
         val badOffset = r1.writeCharacteristic(phone, NearbyGatt.SYNERGY_RECEIVE, true, 5, byteArrayOf(9))
         assertEquals(STATUS_INVALID_OFFSET, badOffset.reply.status)
         assertNull(badOffset.received)
+        assertEquals(0, r1.rejectedPreparedWriteCount(), "偏移无效不属于分段写拒绝计数")
         val done1 = r1.executeWrite(phone, execute = true)
         assertEquals(STATUS_SUCCESS, done1.reply.status)
         assertEquals(NearbyGatt.EXCHANGE, done1.characteristic)
@@ -148,6 +153,7 @@ class NearbyGattTest {
         assertEquals(STATUS_SUCCESS, r2.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(4, 5)).reply.status)
         val tooLarge = r2.writeCharacteristic(phone, NearbyGatt.SYNERGY_RECEIVE, true, 0, byteArrayOf(1, 2, 3, 4, 5))
         assertEquals(STATUS_PREPARE_QUEUE_FULL, tooLarge.reply.status)
+        assertEquals(1, r2.rejectedPreparedWriteCount(), "换特征且超限拒绝要计数")
         assertNull(tooLarge.received)
         val done2 = r2.executeWrite(phone, execute = true)
         assertEquals(NearbyGatt.EXCHANGE, done2.characteristic)
@@ -158,6 +164,7 @@ class NearbyGattTest {
         assertEquals(STATUS_SUCCESS, r3.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(1, 2)).reply.status)
         val replace = r3.writeCharacteristic(phone, NearbyGatt.SYNERGY_RECEIVE, true, 0, byteArrayOf(7, 8, 9))
         assertEquals(STATUS_SUCCESS, replace.reply.status)
+        assertEquals(0, r3.rejectedPreparedWriteCount(), "成功替换不计入分段写拒绝")
         assertContentEquals(byteArrayOf(7, 8, 9), replace.reply.value)
         assertNull(replace.received)
         val done3 = r3.executeWrite(phone, execute = true)
@@ -197,6 +204,8 @@ class NearbyGattTest {
     @Test
     fun connectedReturnsBooleanAndEnforcesMaxClients() {
         val r = NearbyGattResponder(maxClients = 2)
+        assertEquals(0, r.rejectedConnectionCount())
+        assertEquals(0, r.rejectedPreparedWriteCount())
         assertTrue(r.connected(phone))
         assertTrue(r.connected(phone), "同一地址重连不占新名额")
         assertEquals(1, r.connectedCount)
@@ -204,13 +213,18 @@ class NearbyGattTest {
         val third = "02:00:00:00:00:03"
         assertFalse(r.connected(third), "满额后新地址被拒绝")
         assertEquals(2, r.connectedCount)
+        assertEquals(1, r.rejectedConnectionCount(), "满额拒绝新地址要计数")
         assertFalse(r.connected(third), "再次尝试仍被拒绝")
         assertEquals(2, r.connectedCount)
+        assertEquals(2, r.rejectedConnectionCount(), "同一新地址重复尝试仍计入拒绝")
         assertTrue(r.connected(phone), "已记录的地址重连仍成功")
         assertEquals(2, r.connectedCount)
+        assertEquals(2, r.rejectedConnectionCount(), "已记录地址重连不增加拒绝计数")
         r.disconnected(phone)
         assertTrue(r.connected(third), "腾出名额后可接入")
         assertEquals(2, r.connectedCount)
+        assertEquals(2, r.rejectedConnectionCount(), "断开后接入新地址不改变累计拒绝数")
+        assertEquals(0, r.rejectedPreparedWriteCount())
     }
 
     @Test
@@ -231,6 +245,39 @@ class NearbyGattTest {
         assertNull(r.executeWrite(phone, true).received, "分段写状态应重置")
     }
 
+    /**
+     * 拒绝计数是累计值：断开、重连、腾出名额后都不清零，正常成功的请求也不增加计数。
+     */
+    @Test
+    fun rejectedCountsSurviveDisconnectAndReconnect() {
+        val r = NearbyGattResponder(maxClients = 1, maxPreparedBytes = 4)
+        assertTrue(r.connected(phone))
+        assertFalse(r.connected(other))
+        assertEquals(1, r.rejectedConnectionCount())
+        assertEquals(0, r.rejectedPreparedWriteCount())
+
+        // 同一地址重连重置状态，但不清累计拒绝计数。
+        assertTrue(r.connected(phone))
+        assertEquals(1, r.rejectedConnectionCount(), "重连不清理累计拒绝计数")
+        assertEquals(STATUS_SUCCESS, r.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(1, 2, 3)).reply.status)
+        assertEquals(0, r.rejectedPreparedWriteCount())
+        assertEquals(
+            STATUS_PREPARE_QUEUE_FULL,
+            r.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 3, byteArrayOf(4, 5)).reply.status,
+        )
+        assertEquals(1, r.rejectedPreparedWriteCount())
+        assertNull(r.executeWrite(phone, true).received, "超限后准备数据被清空")
+
+        // 断开释放名额后新客户端可接入，两个累计计数都保留。
+        r.disconnected(phone)
+        assertTrue(r.connected(other), "断开后腾出名额")
+        assertEquals(1, r.rejectedConnectionCount(), "断开不清理累计连接拒绝计数")
+        assertEquals(1, r.rejectedPreparedWriteCount(), "断开不清理累计分段写拒绝计数")
+        assertEquals(STATUS_SUCCESS, r.writeCharacteristic(other, NearbyGatt.SYNERGY_RECEIVE, true, 0, byteArrayOf(7)).reply.status)
+        assertContentEquals(byteArrayOf(7), r.executeWrite(other, true).received)
+        assertEquals(1, r.rejectedPreparedWriteCount(), "成功的分段写不增加拒绝计数")
+    }
+
     @Test
     fun readsDoNotCreateClientState() {
         val r = NearbyGattResponder()
@@ -243,11 +290,15 @@ class NearbyGattTest {
     fun fullClientTableRejectsNewPreparedAndDescriptorWrites() {
         val r = NearbyGattResponder(maxClients = 1)
         assertTrue(r.connected(phone))
+        assertEquals(0, r.rejectedPreparedWriteCount())
         val prepared = r.writeCharacteristic(other, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(1))
         assertEquals(STATUS_PREPARE_QUEUE_FULL, prepared.reply.status)
+        assertEquals(1, r.rejectedPreparedWriteCount(), "客户端状态已满时分段写被拒绝要计数")
         assertNull(prepared.received)
         val descriptor = r.writeDescriptor(other, NearbyGatt.SYNERGY_NOTIFY, NearbyGatt.CLIENT_CONFIG, 0, byteArrayOf(1, 0))
         assertEquals(STATUS_INSUFFICIENT_RESOURCES, descriptor.status)
+        assertEquals(1, r.rejectedPreparedWriteCount(), "描述符写被拒绝不属于分段写拒绝计数")
+        assertEquals(0, r.rejectedConnectionCount(), "只有 connected 拒绝才计入连接拒绝")
         assertEquals(1, r.connectedCount)
         assertFalse(r.notificationsEnabled(other, NearbyGatt.SYNERGY_NOTIFY))
         assertNull(r.executeWrite(other, true).received)

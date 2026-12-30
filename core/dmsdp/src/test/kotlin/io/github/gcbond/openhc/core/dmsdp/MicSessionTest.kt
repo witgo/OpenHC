@@ -637,4 +637,11 @@ class MicSessionTest {
         assertEquals(listOf<DmsdpOutput>(DmsdpAction.CloseMicTransport), again)
         assertEquals(1, recorder.notes().count { "没有会话" in it }, recorder.notes().toString())
     }
+
+    @Test
+    fun replyMessageWireFormatIsUnchanged() {
+        val expected = "DMSDP/1.0 200 OK\r\nServiceID: mic1\r\nServiceType: 2\r\n" +
+            "DataSessionID: -42\r\nCSeq: 7\r\n\r\n"
+        assertContentEquals(expected.toByteArray(Charsets.US_ASCII), MicSession.replyMessage("-42", "7"))
+    }
 }

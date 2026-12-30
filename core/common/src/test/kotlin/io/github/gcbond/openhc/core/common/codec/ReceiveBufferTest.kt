@@ -9,6 +9,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 class ReceiveBufferTest {
 
@@ -78,6 +79,32 @@ class ReceiveBufferTest {
         buffer.clear()
         assertEquals(0, buffer.size)
         assertEquals(0, buffer.start)
+    }
+
+    @Test
+    fun clearShrinksOnlyAbove64Kib() {
+        val exact = ReceiveBuffer(64 * 1024)
+        val exactArray = exact.array
+        exact.append(byteArrayOf(1), 0, 1)
+        exact.clear()
+        assertSame(exactArray, exact.array, "恰好 64KiB 不缩")
+        assertEquals(64 * 1024, exact.array.size)
+        assertEquals(0, exact.size)
+
+        val above = ReceiveBuffer(64 * 1024 + 1)
+        above.append(ByteArray(10))
+        above.clear()
+        assertEquals(ReceiveBuffer.DEFAULT_CAPACITY, above.array.size, "超过 64KiB 缩回默认容量")
+        assertEquals(0, above.size)
+        assertEquals(0, above.start)
+        assertEquals(0, above.end)
+
+        val grown = ReceiveBuffer(8)
+        grown.append(ByteArray(70_000))
+        assertTrue(grown.array.size > 64 * 1024)
+        grown.clear()
+        assertEquals(ReceiveBuffer.DEFAULT_CAPACITY, grown.array.size)
+        assertEquals(0, grown.size)
     }
 
     @Test

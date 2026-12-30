@@ -1,5 +1,6 @@
 package io.github.gcbond.openhc.core.auth
 
+import io.github.gcbond.openhc.core.auth.crypto.Ed25519Keys
 import io.github.gcbond.openhc.core.auth.hichain.HiChainBuild
 import io.github.gcbond.openhc.core.auth.hichain.PakeServer
 import io.github.gcbond.openhc.core.auth.hichain.StsServer
@@ -203,34 +204,76 @@ class AuthenticatorHardeningTest {
     }
 
     @Test
-    fun unexpectedExceptionDuringReceiveBecomesInnerError() {
-        val backing = trustedStore()
+    fun findPeerIsQueriedOnceAndStsReusesCachedKey() {
         val serviceId = ServiceId.of(Synthetic.SERVICE)
+        val identity = LocalIdentity(serviceId, Synthetic.CAR_ID.toByteArray(Charsets.US_ASCII), ByteArray(32) { 1 })
+        val phoneStore = TestPhone.Store()
+        val phone = TestPhone(
+            Synthetic.SERVICE,
+            Synthetic.PHONE_ID,
+            Synthetic.CAR_ID,
+            null,
+            SequenceRandom("once-phone"),
+            phoneStore,
+        )
+        val peer = TrustedPeer(
+            serviceId,
+            Synthetic.PHONE_ID.toByteArray(Charsets.US_ASCII),
+            Ed25519Keys.publicKey(phoneStore.seed!!),
+        )
+        val backing = InMemoryTrustStore(TrustStoreSnapshot(listOf(identity), listOf(peer)))
+        phoneStore.carPublicKey = identity.publicKey
         var findPeerCalls = 0
         val store = object : TrustStore {
             override fun findLocalIdentity(id: ServiceId, authId: ByteArray) = backing.findLocalIdentity(id, authId)
             override fun findPeer(id: ServiceId, authId: ByteArray): TrustedPeer? {
                 findPeerCalls++
-                if (findPeerCalls > 1) throw IllegalStateException("存储读失败")
+                if (findPeerCalls > 1) throw IllegalStateException("不应再次查询信任库")
                 return backing.findPeer(id, authId)
             }
             override fun commitPairing(identity: LocalIdentity, peer: TrustedPeer) = backing.commitPairing(identity, peer)
         }
-        val car = KotlinAccessoryAuthenticator(carConfig(pin = null), store, SequenceRandom("inner-error-car"))
+        val car = KotlinAccessoryAuthenticator(carConfig(pin = null), store, SequenceRandom("once-car"))
         assertTrue(car.peerTrusted)
-        val carKey = backing.snapshot().identities.single().publicKey
-        val phoneStore = TestPhone.Store().also { it.carPublicKey = carKey }
-        val phone = TestPhone(Synthetic.SERVICE, Synthetic.PHONE_ID, Synthetic.CAR_ID, null, SequenceRandom("inner-error-phone"), phoneStore)
+        assertEquals(1, findPeerCalls, "构造时只查一次信任库")
 
         val startActions = car.onMessage(phone.startSts())
         assertEquals(listOf(HcResult.KEY_AGREEMENT_PROCESSING), startActions.resultCodes())
         val endMessage = phone.onMessage(startActions.sent().single()) ?: error("手机未生成 STS 结束请求")
         val actions = car.onMessage(endMessage)
 
-        assertEquals(HcError.INNER_ERROR, assertIsLocalFailure(actions))
-        assertEquals(listOf(HiChainBuild.inform(HcError.INNER_ERROR.code)), actions.sent())
+        val succeeded = actions.filterIsInstance<AccessoryAction.Succeeded>().single()
+        assertEquals(16, succeeded.sessionKey.size)
+        assertEquals(listOf(0), actions.resultCodes())
         assertTrue(car.isFinished)
-        assertEquals(2, findPeerCalls, "创建时查一次，STS 结束时查一次")
+        assertEquals(1, findPeerCalls, "STS 结束时复用构造时缓存的公钥，不再查询信任库")
+        phone.onMessage(actions.sent().single())
+        assertTrue(phone.succeeded)
+        assertContentEquals(succeeded.sessionKey, phone.sessionKey)
+    }
+
+    @Test
+    fun untrustedPeerIsQueriedOnceAndStsRejected() {
+        val backing = InMemoryTrustStore()
+        var findPeerCalls = 0
+        val store = object : TrustStore {
+            override fun findLocalIdentity(id: ServiceId, authId: ByteArray) = backing.findLocalIdentity(id, authId)
+            override fun findPeer(id: ServiceId, authId: ByteArray): TrustedPeer? {
+                findPeerCalls++
+                return backing.findPeer(id, authId)
+            }
+            override fun commitPairing(identity: LocalIdentity, peer: TrustedPeer) = backing.commitPairing(identity, peer)
+        }
+        val car = KotlinAccessoryAuthenticator(carConfig(pin = null), store, SequenceRandom("untrusted-car"))
+        assertFalse(car.peerTrusted)
+        assertEquals(1, findPeerCalls)
+        val phone = TestPhone(Synthetic.SERVICE, Synthetic.PHONE_ID, Synthetic.CAR_ID, null, SequenceRandom("untrusted-phone"))
+        val actions = car.onMessage(phone.startSts())
+
+        assertEquals(HcError.SERVICE_CONFIRM_ERROR, assertIsLocalFailure(actions))
+        assertEquals(listOf(HiChainBuild.inform(HcError.SERVICE_CONFIRM_ERROR.code)), actions.sent())
+        assertTrue(car.isFinished)
+        assertEquals(1, findPeerCalls, "未信任被拒时也只查询一次信任库")
     }
 
     private fun assertIsLocalFailure(actions: List<AccessoryAction>): HcError =

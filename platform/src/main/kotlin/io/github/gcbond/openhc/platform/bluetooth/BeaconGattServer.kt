@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import io.github.gcbond.openhc.core.common.diag.LogLimiter
 import io.github.gcbond.openhc.core.nearby.NearbyGatt
 import io.github.gcbond.openhc.core.nearby.NearbyGattResponder
 import io.github.gcbond.openhc.platform.wifi.MacText
@@ -47,6 +48,7 @@ class BeaconGattServer(
 
     private val app = context.applicationContext ?: context
     private val responder = NearbyGattResponder()
+    private val requestLogLimiter = LogLimiter(REQUEST_LOG_INTERVAL_MILLIS, 32)
     private val lock = Any()
     private var server: BluetoothGattServer? = null
     private val pending = ArrayDeque<NearbyGatt.Service>()
@@ -198,7 +200,7 @@ class BeaconGattServer(
         }
 
         override fun onMtuChanged(device: BluetoothDevice?, mtu: Int) {
-            if (!isClosed()) log("GATT：${MacText.mask(addressOf(device))} 协商 MTU $mtu")
+            if (!isClosed()) limitedLog("mtu:${MacText.mask(addressOf(device))}", "GATT：${MacText.mask(addressOf(device))} 协商 MTU $mtu")
         }
 
         override fun onCharacteristicReadRequest(
@@ -207,7 +209,10 @@ class BeaconGattServer(
             if (device == null || characteristic == null || isClosed()) return
             val address = addressOf(device)
             val reply = responder.readCharacteristic(address, characteristic.uuid, offset)
-            log("GATT：${MacText.mask(address)} 读 ${NearbyGatt.short(characteristic.uuid)}（偏移 $offset）→ 状态 ${reply.status}")
+            limitedLog(
+                "read:${MacText.mask(address)}",
+                "GATT：${MacText.mask(address)} 读 ${NearbyGatt.short(characteristic.uuid)}（偏移 $offset）→ 状态 ${reply.status}",
+            )
             respond(device, requestId, reply.status, offset, reply.value)
         }
 
@@ -219,7 +224,8 @@ class BeaconGattServer(
             val address = addressOf(device)
             val write = responder.writeCharacteristic(address, characteristic.uuid, preparedWrite, offset, value)
             if (write.reply.status != NearbyGattResponder.STATUS_SUCCESS || preparedWrite) {
-                log(
+                limitedLog(
+                    "write:${MacText.mask(address)}",
                     "GATT：${MacText.mask(address)} 写 ${NearbyGatt.short(characteristic.uuid)}" +
                         "（${if (preparedWrite) "分段，" else ""}偏移 $offset，${value?.size ?: 0} 字节）→ 状态 ${write.reply.status}",
                 )
@@ -232,7 +238,7 @@ class BeaconGattServer(
             if (device == null || isClosed()) return
             val address = addressOf(device)
             val write = responder.executeWrite(address, execute)
-            if (!execute) log("GATT：${MacText.mask(address)} 取消分段写")
+            if (!execute) limitedLog("execute:${MacText.mask(address)}", "GATT：${MacText.mask(address)} 取消分段写")
             respond(device, requestId, write.reply.status, 0, null)
             logReceived(address, write)
         }
@@ -248,7 +254,10 @@ class BeaconGattServer(
             } else {
                 responder.readDescriptor(address, owner, descriptor.uuid, offset)
             }
-            log("GATT：${MacText.mask(address)} 读 ${owner?.let { NearbyGatt.short(it) }} 的 ${NearbyGatt.short(descriptor.uuid)} → 状态 ${reply.status}")
+            limitedLog(
+                "descriptor-read:${MacText.mask(address)}",
+                "GATT：${MacText.mask(address)} 读 ${owner?.let { NearbyGatt.short(it) }} 的 ${NearbyGatt.short(descriptor.uuid)} → 状态 ${reply.status}",
+            )
             respond(device, requestId, reply.status, offset, reply.value)
         }
 
@@ -265,7 +274,8 @@ class BeaconGattServer(
                 responder.writeDescriptor(address, owner, descriptor.uuid, offset, value)
             }
             val enabled = owner != null && responder.notificationsEnabled(address, owner)
-            log(
+            limitedLog(
+                "descriptor-write:${MacText.mask(address)}",
                 "GATT：${MacText.mask(address)} 写 ${owner?.let { NearbyGatt.short(it) }} 的 ${NearbyGatt.short(descriptor.uuid)}" +
                     " → 状态 ${reply.status}，通知${if (enabled) "开" else "关"}",
             )
@@ -276,7 +286,16 @@ class BeaconGattServer(
     private fun logReceived(address: String, write: NearbyGattResponder.Write) {
         val data = write.received ?: return
         val target = write.characteristic?.let { NearbyGatt.short(it) } ?: "?"
-        log("GATT：${MacText.mask(address)} 写入 $target：${NearbyGattResponder.describe(data)}")
+        limitedLog(
+            "received:${MacText.mask(address)}",
+            "GATT：${MacText.mask(address)} 写入 $target：${NearbyGattResponder.describe(data)}",
+        )
+    }
+
+    /** 同一客户端的高频 GATT 请求日志至少间隔 [REQUEST_LOG_INTERVAL_MILLIS]，放行时附上省略条数。 */
+    private fun limitedLog(key: String, message: String) {
+        val suppressed = requestLogLimiter.allow(key) ?: return
+        log(if (suppressed > 0) "$message（此前同类省略 $suppressed 条）" else message)
     }
 
     @SuppressLint("MissingPermission")
@@ -303,6 +322,9 @@ class BeaconGattServer(
     private companion object {
         /** 同一个服务加失败时最多再试几次。 */
         const val MAX_ADD_RETRIES = 2
+
+        /** 同一客户端同类 GATT 请求日志的最小间隔。 */
+        const val REQUEST_LOG_INTERVAL_MILLIS = 2_000L
 
         @SuppressLint("MissingPermission")
         fun closeQuietly(s: BluetoothGattServer) {

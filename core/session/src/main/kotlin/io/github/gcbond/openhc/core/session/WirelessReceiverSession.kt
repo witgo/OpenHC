@@ -4,6 +4,7 @@ import io.github.gcbond.openhc.core.auth.AuthMode
 import io.github.gcbond.openhc.core.auth.HiCarAuthAction
 import io.github.gcbond.openhc.core.auth.PinCodes
 import io.github.gcbond.openhc.core.common.MalformedMessageException
+import io.github.gcbond.openhc.core.common.diag.LogLimiter
 import io.github.gcbond.openhc.core.common.identity.BluetoothAddress
 import io.github.gcbond.openhc.core.dmsdp.MirrorCommand
 import io.github.gcbond.openhc.core.dmsdp.MirrorConfig
@@ -90,6 +91,7 @@ class WirelessReceiverSession internal constructor(
     private class ReconnectTarget(val address: String, val tag: ByteArray)
 
     private val ids = IdSource()
+    private val diagLimiter = LogLimiter(DIAG_THROTTLE_MILLIS)
     private val endpoints = HashMap<Int, Endpoint>()
 
     private var controlListener: Endpoint? = null
@@ -879,6 +881,7 @@ class WirelessReceiverSession internal constructor(
             for (o in quietly { w.stop(nowMillis) }) if (o !is SessionEvent.Ended) out.common(o)
         }
         for (ep in listOf(authConn, authListener, control, controlListener, dialEndpoint, network)) close(ep, out)
+        endpoints.clear()
         wipeKey()
         pendingAuthRequests.clear()
         pendingDataChannel = null
@@ -941,10 +944,22 @@ class WirelessReceiverSession internal constructor(
     private fun close(ep: Endpoint?, out: Out) {
         if (ep == null || ep.state == State.CLOSED) return
         ep.state = State.CLOSED
+        endpoints.remove(ep.id)
         out.add(if (ep.channel == WirelessChannel.WIFI_NETWORK) WirelessAction.StopWifiNetwork(ep.id) else WirelessAction.RfcommClose(ep.id))
     }
 
     private fun diag(layer: SessionLayer, message: String, out: Out) {
+        val key = when {
+            message.startsWith("UnhandledControlMessage(") -> "unhandled-control"
+            message.startsWith("UnhandledDeviceData(") -> "unhandled-device"
+            else -> null
+        }
+        if (key != null) {
+            val suppressed = diagLimiter.allow(key) ?: return
+            val note = if (suppressed > 0) "（此前同类未处理消息省略 $suppressed 条）" else ""
+            out.common(SessionEvent.Diagnostic(layer, message + note))
+            return
+        }
         out.common(SessionEvent.Diagnostic(layer, message))
     }
 
@@ -962,6 +977,9 @@ class WirelessReceiverSession internal constructor(
          * 不认这辆车时不到 1 秒（实车 2026-11）。
          */
         const val QUICK_DECLINE_MILLIS = 3_000L
+
+        /** 同类未处理消息诊断的最小间隔：对端重复发未实现请求时不刷屏，仍保留一条并汇总省略数。 */
+        const val DIAG_THROTTLE_MILLIS = 2_000L
 
         fun describe(e: Throwable): String = e.javaClass.simpleName + (e.message?.let { "：$it" } ?: "")
     }

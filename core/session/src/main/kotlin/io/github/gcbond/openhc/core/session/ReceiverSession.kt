@@ -2,6 +2,7 @@ package io.github.gcbond.openhc.core.session
 
 import io.github.gcbond.openhc.core.auth.HiCarAuthAction
 import io.github.gcbond.openhc.core.common.MalformedMessageException
+import io.github.gcbond.openhc.core.common.diag.LogLimiter
 import io.github.gcbond.openhc.core.dmsdp.DmsdpAction
 import io.github.gcbond.openhc.core.dmsdp.DmsdpChannel
 import io.github.gcbond.openhc.core.dmsdp.DmsdpEvent
@@ -95,6 +96,7 @@ class ReceiverSession internal constructor(
     /** 视频回调抛出的异常，与各层的协议错误区分开。 */
     private class SinkFailure(message: String) : RuntimeException(message)
 
+    private val diagLimiter = LogLimiter(DIAG_THROTTLE_MILLIS)
     private val endpoints = HashMap<Int, Endpoint>()
 
     private var controlListener: Endpoint? = null
@@ -802,7 +804,7 @@ class ReceiverSession internal constructor(
     /** TCP 时开监听；UDP 时绑 UDP 端口收数据报（手机不连，直接往这里发）。 */
     private fun tryAudioPorts(out: Out) {
         audioAttempts++
-        val port = AUDIO_PORT_MIN + 2 * config.random.nextInt((AUDIO_PORT_MAX - AUDIO_PORT_MIN) / 2 + 1)
+        val port = config.audioPortMin + 2 * config.random.nextInt((config.audioPortMax - config.audioPortMin) / 2 + 1)
         audioPort = port
         audioUdpHeard = false
         audioListener = if (audioUdp) bindUdp(SessionChannel.AUDIO, config.localIp, port, out) else listen(SessionChannel.AUDIO, config.localIp, port, null, out)
@@ -825,7 +827,7 @@ class ReceiverSession internal constructor(
         val listenerFailed = ep === audioListener && ep.state == State.OPENING
         if (listenerFailed) {
             closeAudio(out)
-            if (audioAttempts < AUDIO_PORT_ATTEMPTS) {
+            if (audioAttempts < config.audioPortAttempts) {
                 diag(SessionLayer.SESSION, "音频端口开不了（$message），换一个端口再试", out)
                 tryAudioPorts(out)
             } else {
@@ -909,7 +911,7 @@ class ReceiverSession internal constructor(
 
     /** 虚拟 Modem 用的 UDP 端口：与媒体音频错开（媒体音频用 AUDIO_PORT_MIN 起的偶端口），[offset] 是 0 或 2。 */
     private fun virtualModemPort(offset: Int): Int =
-        VIRMODEM_PORT_MIN + 4 * config.random.nextInt((VIRMODEM_PORT_MAX - VIRMODEM_PORT_MIN) / 4) + offset
+        config.virmodemPortMin + 4 * config.random.nextInt((config.virmodemPortMax - config.virmodemPortMin) / 4) + offset
 
     private fun closeVirtualModemSpeakers(out: Out) {
         close(virmodemSpeaker, out)
@@ -1163,6 +1165,17 @@ class ReceiverSession internal constructor(
     }
 
     private fun diag(layer: SessionLayer, message: String, out: Out) {
+        val key = when {
+            message.startsWith("UnhandledControlMessage(") -> "unhandled-control"
+            message.startsWith("UnhandledDeviceData(") -> "unhandled-device"
+            else -> null
+        }
+        if (key != null) {
+            val suppressed = diagLimiter.allow(key) ?: return
+            val note = if (suppressed > 0) "（此前同类未处理消息省略 $suppressed 条）" else ""
+            out.add(SessionEvent.Diagnostic(layer, message + note))
+            return
+        }
         out.add(SessionEvent.Diagnostic(layer, message))
     }
 
@@ -1179,14 +1192,8 @@ class ReceiverSession internal constructor(
 
         /** 设备服务类型：显示（投屏画面）。 */
         const val SERVICE_TYPE_DISPLAY = 8L
-        /** 音频端口从这个范围里挑偶数（本机的选择：RTP 习惯用偶数口，不是协议规定）。 */
-        const val AUDIO_PORT_MIN = 20_000
-
-        /** 虚拟 Modem 的 UDP 端口范围：与媒体音频的 20000 起错开，避免抢同一个口。 */
-        const val VIRMODEM_PORT_MIN = 30_000
-        const val VIRMODEM_PORT_MAX = 39_998
-        const val AUDIO_PORT_MAX = 59_998
-        const val AUDIO_PORT_ATTEMPTS = 8
+        /** 同类未处理消息诊断的最小间隔：对端重复发未实现请求时不刷屏，仍保留一条并汇总省略数。 */
+        const val DIAG_THROTTLE_MILLIS = 2_000L
 
         fun describe(e: Throwable): String = e.javaClass.simpleName + (e.message?.let { "：$it" } ?: "")
     }

@@ -90,6 +90,14 @@ class ReceiverConfig(
     val mirror: Boolean = false,
     /** 只在手机接受镜像后用于协商独立投屏的画布。 */
     val independentLayout: IndependentLayout = IndependentLayout.STANDARD,
+    /** 媒体音频数据端口范围（偶数端口优先，避开系统常用端口）；与虚拟 Modem 端口段错开。 */
+    val audioPortMin: Int = 20_000,
+    val audioPortMax: Int = 29_998,
+    /** 媒体音频端口被占用时最多换几次端口。 */
+    val audioPortAttempts: Int = 8,
+    /** 虚拟 Modem 通话音频 UDP 端口范围：与媒体音频范围错开。 */
+    val virmodemPortMin: Int = 30_000,
+    val virmodemPortMax: Int = 39_998,
 ) {
     /** 本机 deviceId（64 位大写十六进制）：认证里的本机身份、设备会话里的本机标识都用它。 */
     val deviceId: String = NearbySession.deviceId(identity.host, bluetoothAddress)
@@ -103,6 +111,16 @@ class ReceiverConfig(
         require(isIpv4(controlBindHost)) { "controlBindHost 必须是 IPv4 地址: $controlBindHost" }
         require(authEnvelopeVersion.isNotEmpty()) { "authEnvelopeVersion 不能为空" }
         require(dayNight in DAY_NIGHT_VALUES) { "dayNight 只能是 day / night / pending，实际 $dayNight" }
+        require(audioPortMin in 1024..65534 && audioPortMax in 1024..65534 && audioPortMin <= audioPortMax) {
+            "媒体音频端口范围非法: $audioPortMin..$audioPortMax"
+        }
+        require(audioPortAttempts > 0) { "audioPortAttempts 必须为正: $audioPortAttempts" }
+        require(virmodemPortMin in 1024..65534 && virmodemPortMax in 1024..65534 && virmodemPortMax - virmodemPortMin >= 4) {
+            "虚拟 Modem 端口范围非法: $virmodemPortMin..$virmodemPortMax"
+        }
+        require(virmodemPortMax < audioPortMin || audioPortMax < virmodemPortMin) {
+            "媒体音频与虚拟 Modem 端口范围不能重叠"
+        }
         // 各层配置在会话途中才创建；这里先用同样的参数试建一遍，把配置错误提前到启动时。
         if (mirror) require(display.width in 1..65535 && display.height in 1..65535) { "镜像画布宽高必须在 1..65535 内" }
         authConfig()

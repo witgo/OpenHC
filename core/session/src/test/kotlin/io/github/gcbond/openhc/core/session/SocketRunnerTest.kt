@@ -11,6 +11,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.Collections
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -321,6 +322,10 @@ class SocketRunnerTest {
         val rejected = logs.filter { "又连进来一条" in it }
         assertEquals(3, rejected.size, logs.toString())
         assertTrue("之后的不再记" in rejected.last(), rejected.toString())
+        val snapshot = runner.snapshot()
+        assertEquals(4L, snapshot.extraConnectionsRejected, "4 条多余连接都应计入拒绝计数")
+        assertEquals(0, snapshot.activeResources)
+        assertEquals(0, snapshot.aliveThreads)
     }
 
     /** 真机默认的走法：通配地址监听，本端地址对得上的连接照常接受。 */
@@ -472,6 +477,38 @@ class SocketRunnerTest {
         assertEquals(listOf("start", "stop"), session.calls)
     }
 
+    /**
+     * 用例描述：事件回调抛异常时 snapshot().callbackFailures 精确记录失败次数，且只统计真正抛出异常的调用
+     * 预制条件：会话 start 发一条 Diagnostic，stop 输出 Ended(LocalStop)，回调第一次调用抛异常、第二次正常返回
+     * 输入参数：事件回调依次收到 Diagnostic 与 Ended 两条事件
+     * 预期结果：callbackFailures 精确为 1，callback 收到 2 次调用，runner.failure 为 null
+     */
+    @Test
+    fun snapshotCountsEventCallbackFailures() {
+        val session = ScriptedSession()
+        session.onStart = { listOf(SessionEvent.Diagnostic(SessionLayer.SESSION, "x")) }
+        var deliveries = 0
+        val runner = SocketRunner(
+            session,
+            {
+                if (++deliveries == 1) throw IllegalStateException("回调出错")
+            },
+            SocketRunner.Options(threadName = prefix),
+        )
+        runners += runner
+        runner.start()
+        runner.close()
+        assertTrue(runner.isTerminated)
+        assertNull(runner.failure)
+        assertEquals(listOf("start", "stop"), session.calls)
+        assertEquals(2, deliveries, "事件回调应收到 Diagnostic 与 Ended 两条事件")
+        val snapshot = runner.snapshot()
+        assertEquals(1L, snapshot.callbackFailures, "只有第一次抛异常的回调计入 callbackFailures")
+        assertEquals(0L, snapshot.droppedInputs)
+        assertEquals(0L, snapshot.writeQueueDrops)
+        assertEquals(0L, snapshot.extraConnectionsRejected)
+    }
+
     @Test
     fun closeWaitsForProtocolThreadExit() {
         repeat(100) {
@@ -493,6 +530,78 @@ class SocketRunnerTest {
         val runner = SocketRunner(ScriptedSession(), { }, SocketRunner.Options(threadName = prefix))
         runner.close()
         assertTrue(runner.isTerminated)
+    }
+
+    /**
+     * 用例描述：snapshot() 在启动前后都返回正确的空运行态（资源、收尾中连接、线程、队列均为 0）与配置容量
+     * 预制条件：会话 start 无输出，close 时 stop 输出 Ended(LocalStop)
+     * 输入参数：Options 指定 inputQueueCapacity=16、writeQueueCapacity=8
+     * 预期结果：启动前与结束后的 activeResources/closingConnections/aliveThreads/inputQueueDepth/pendingWrites/
+     *          writeQueueCapacity 及四类累计计数全为 0；容量字段等于配置值；toString 带出各项标签
+     */
+    @Test
+    fun snapshotIsEmptyBeforeStartAndAfterTermination() {
+        val session = ScriptedSession()
+        val runner = SocketRunner(
+            session,
+            { events += it },
+            SocketRunner.Options(threadName = prefix, inputQueueCapacity = 16, writeQueueCapacity = 8),
+        )
+        runners += runner
+        val before = runner.snapshot()
+        assertEquals(0, before.activeResources)
+        assertEquals(0, before.closingConnections)
+        assertEquals(0, before.aliveThreads)
+        assertEquals(0, before.inputQueueDepth)
+        assertEquals(16, before.inputQueueCapacity)
+        assertEquals(0, before.pendingWrites)
+        assertEquals(0, before.writeQueueCapacity)
+        assertEquals(0L, before.droppedInputs)
+        assertEquals(0L, before.writeQueueDrops)
+        assertEquals(0L, before.callbackFailures)
+        assertEquals(0L, before.extraConnectionsRejected)
+        val text = before.toString()
+        for (label in listOf(
+            "资源=0", "收尾中=0", "线程=0", "输入队列=0/16", "待写=0/0",
+            "输入丢弃=0", "写队列丢弃=0", "回调失败=0", "拒绝多余连接=0",
+        )) {
+            assertTrue(label in text, "快照文本缺少「$label」：$text")
+        }
+
+        runner.start()
+        runner.close()
+        assertTrue(runner.isTerminated)
+        val after = runner.snapshot()
+        assertEquals(0, after.activeResources, "结束后资源应全部关闭")
+        assertEquals(0, after.closingConnections, "结束后收尾中的连接应为 0")
+        assertEquals(0, after.aliveThreads, "结束后线程数应为 0")
+        assertEquals(0, after.inputQueueDepth, "结束后输入队列应为 0")
+        assertEquals(0, after.pendingWrites, "结束后待写应为 0")
+        assertEquals(0, after.writeQueueCapacity, "没有连接时写队列容量为 0")
+        assertEquals(0L, after.droppedInputs)
+        assertEquals(0L, after.writeQueueDrops)
+        assertEquals(0L, after.callbackFailures)
+        assertEquals(0L, after.extraConnectionsRejected)
+        assertEquals(16, after.inputQueueCapacity)
+    }
+
+    /**
+     * 用例描述：协议线程结束后再 submit 的任务无法入队，计入 droppedInputs 且不留在队列里
+     * 预制条件：会话正常停止，执行器已终止（acceptingInputs 已置 false）
+     * 输入参数：终止后调用 runner.submit { emptyList() }
+     * 预期结果：droppedInputs 精确为 1，inputQueueDepth 为 0，runner.failure 为 null
+     */
+    @Test
+    fun snapshotCountsDroppedInputsAfterTermination() {
+        val session = ScriptedSession()
+        val runner = runner(session)
+        runner.close()
+        assertTrue(runner.isTerminated)
+        runner.submit { emptyList() }
+        val snapshot = runner.snapshot()
+        assertEquals(1L, snapshot.droppedInputs, "终止后提交的输入被丢弃并计数")
+        assertEquals(0, snapshot.inputQueueDepth, "被丢弃的输入不留在队列里")
+        assertNull(runner.failure)
     }
 
     /**
@@ -537,6 +646,11 @@ class SocketRunnerTest {
                 assertTrue(runner.isTerminated)
                 assertTrue(System.nanoTime() - began < TimeUnit.SECONDS.toNanos(5))
                 assertNull(runner.failure)
+                val snapshot = runner.snapshot()
+                assertTrue(snapshot.writeQueueDrops >= 1L, "写队列满丢弃应计入 writeQueueDrops：$snapshot")
+                assertEquals(0, snapshot.activeResources)
+                assertEquals(0, snapshot.aliveThreads)
+                assertEquals(0, snapshot.inputQueueDepth)
             }
         }
     }
@@ -1116,6 +1230,62 @@ class SocketRunnerTest {
         val ended = events.filterIsInstance<SessionEvent.Ended>()
         assertEquals(1, ended.size, events.toString())
         assertEquals(EndReason.LocalStop, ended.single().reason)
+    }
+
+    /**
+     * 协议线程因未预期 Error 退出时，队列里尚未处理的 Input.Data / Input.Datagram 的读缓冲也要归还 BufferPool，
+     * 不能因为异常路径把池里的缓冲永久占住。
+     */
+    @Test
+    fun fatalProtocolExitReturnsQueuedInputBuffersToPool() {
+        val session = ScriptedSession()
+        val runner = runner(session)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        runner.submit {
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            throw AssertionError("协议线程失败")
+        }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+
+        val bufferPoolClass = SocketRunner::class.java.declaredClasses.single { it.simpleName == "BufferPool" }
+        val pool = bufferPoolClass.declaredConstructors.single().let {
+            it.isAccessible = true
+            it.newInstance(2, 16)
+        }
+        val free = bufferPoolClass.getDeclaredField("free").let {
+            it.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            it.get(pool) as ArrayBlockingQueue<ByteArray>
+        }
+        val dataBuffer = free.poll()!!
+        val datagramBuffer = free.poll()!!
+        assertTrue(free.isEmpty())
+
+        val inputClass = SocketRunner::class.java.declaredClasses.single { it.simpleName == "Input" }
+        fun newInput(name: String, id: Int, buffer: ByteArray, length: Int): Any {
+            val type = inputClass.declaredClasses.single { it.simpleName == name }
+            val ctor = type.declaredConstructors.single().apply { isAccessible = true }
+            return ctor.newInstance(id, buffer, length, pool)
+        }
+        val queue = SocketRunner::class.java.getDeclaredField("queue").let {
+            it.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            it.get(runner) as ArrayBlockingQueue<Any>
+        }
+        assertTrue(queue.offer(newInput("Data", 1, dataBuffer, 4)))
+        assertTrue(queue.offer(newInput("Datagram", 2, datagramBuffer, 6)))
+
+        release.countDown()
+        assertTrue(runner.awaitTermination(5_000))
+        val failure = assertIs<AssertionError>(runner.failure)
+        assertEquals("协议线程失败", failure.message)
+        assertEquals(2, free.size, "未处理的 Data/Datagram 缓冲应归还 BufferPool")
+        assertTrue(free.contains(dataBuffer))
+        assertTrue(free.contains(datagramBuffer))
+        assertTrue(queue.isEmpty(), "退出时队列应排空")
+        assertTrue(session.calls.none { it.startsWith("data") || it.startsWith("datagram") }, session.calls.toString())
     }
 
     /** 取输出流时抛运行时异常的 socket，用来触发写线程的 Throwable 兜底分支。 */

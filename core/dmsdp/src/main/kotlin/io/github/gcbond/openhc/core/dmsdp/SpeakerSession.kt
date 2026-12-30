@@ -436,7 +436,7 @@ internal class SpeakerSession(
     /** 不带触发字段、只带 AudioParameter 的参数更新：回 200（这类消息还没在真机上见过，回 200 免得手机等应答）。 */
     private fun onAudioParameter(message: DmsdpMessage) {
         val cseq = validCSeq(message) ?: return
-        val sessionId = message.header(DATA_SESSION_ID)?.takeIf { SESSION_ID.matches(it) }
+        val sessionId = dmsdpValidSessionId(message)
             ?: current?.info?.dataSessionId ?: "0"
         reply(sessionId, cseq)
         note(current?.info, "手机发来音频参数，已回 200")
@@ -584,8 +584,8 @@ internal class SpeakerSession(
     }
 
     private fun validCSeq(message: DmsdpMessage): String? {
-        val cseq = message.header(CSEQ)
-        if (cseq == null || cseq.length > MAX_CSEQ_DIGITS || !isAsciiDecimal(cseq)) {
+        val cseq = dmsdpValidCSeq(message)
+        if (cseq == null) {
             note(null, "数据会话消息缺少有效的 CSeq，没有应答")
             return null
         }
@@ -593,8 +593,8 @@ internal class SpeakerSession(
     }
 
     private fun validSessionId(message: DmsdpMessage): String? {
-        val id = message.header(DATA_SESSION_ID)
-        if (id == null || !SESSION_ID.matches(id)) {
+        val id = dmsdpValidSessionId(message)
+        if (id == null) {
             note(null, "数据会话消息缺少有效的 DataSessionID，没有应答")
             return null
         }
@@ -666,7 +666,6 @@ internal class SpeakerSession(
 
         const val STATUS_OK = "DMSDP/1.0 200 OK"
         const val STATUS_CODE_OK = 200
-        private const val MAX_CSEQ_DIGITS = 9
         private const val MAX_LISTENER_FAILURE_NOTES = 3
 
         /** 一条连接上最多分别记几路的通道（本机限制，路数正常是一两路）。 */
@@ -675,19 +674,9 @@ internal class SpeakerSession(
         /** 手机自报的名字最多留这么多字（只给应用显示用）。 */
         private const val MAX_NAME_CHARS = 40
 
-        /** DataSessionID：十进制整数，可能带负号。 */
-        private val SESSION_ID = Regex("-?[0-9]{1,19}")
-
         /** 对触发的 200：头部依次是 ServiceID、ServiceType、DataSessionID、CSeq（手机的）。 */
-        fun replyMessage(sessionId: String, cseq: String): ByteArray = DmsdpMessage.encode(
-            STATUS_OK,
-            listOf(
-                SERVICE_ID to DmsdpConfig.SPEAKER_SERVICE_ID,
-                SERVICE_TYPE to DATA_SERVICE_TYPE,
-                DATA_SESSION_ID to sessionId,
-                CSEQ to cseq,
-            ),
-        )
+        fun replyMessage(sessionId: String, cseq: String): ByteArray =
+            dmsdpOkReply(DmsdpConfig.SPEAKER_SERVICE_ID, DATA_SERVICE_TYPE, sessionId, cseq)
 
         /**
          * 车机的 SETUP。头部顺序是线上格式的一部分：ServiceID、ServiceType、DataSessionID、CSeq、Simple、

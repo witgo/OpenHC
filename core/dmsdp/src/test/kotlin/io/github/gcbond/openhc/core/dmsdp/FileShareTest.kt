@@ -274,6 +274,48 @@ class FileShareTest {
     }
 
     @Test
+    fun completeTimeoutMustBePositive() {
+        assertEquals(30_000L, DmsdpConfig.FileShare().completeTimeoutMillis)
+        assertEquals(5_000L, DmsdpConfig.FileShare(completeTimeoutMillis = 5_000).completeTimeoutMillis)
+        for (bad in listOf(0L, -1L)) {
+            assertFailsWith<IllegalArgumentException> { DmsdpConfig.FileShare(completeTimeoutMillis = bad) }
+        }
+    }
+
+    @Test
+    fun completingTimesOutFromLastDataActivity() {
+        val session = connected(DmsdpConfig.FileShare(completeTimeoutMillis = 5_000))
+        val id = session.offered("a.txt" to 3, nowMillis = 10_000)
+        session.acceptFileOffer(id, 11_000)
+        val received = session.feed(DmsdpChannel.FILE_DATA, named("a.txt", "abc".toByteArray()), 20_000)
+        assertIs<DmsdpEvent.FileOfferReceived>(received.last())
+        assertEquals(25_000, session.nextTickAtMillis, "COMPLETING 从收齐时刻起算 completeTimeoutMillis")
+        assertTrue(session.onTick(24_999).none { it is DmsdpEvent.FileOfferEnded })
+        val expired = session.onTick(25_000)
+        assertEquals(CrossVectors.FILE_CONTROL_108, expired.sends(DmsdpChannel.FILE_CONTROL).single().toHex())
+        assertEquals(DmsdpChannel.FILE_DATA, assertIs<DmsdpAction.Close>(expired.filterIsInstance<DmsdpAction.Close>().single()).channel)
+        val ended = assertIs<DmsdpEvent.FileOfferEnded>(expired.events().single())
+        assertEquals(id, ended.offerId)
+        assertEquals(DmsdpEvent.FileOfferEnded.Reason.LOCAL_TIMEOUT, ended.reason)
+        assertTrue(session.onTick(25_001).isEmpty(), "超时取消后不再产生输出")
+    }
+
+    @Test
+    fun completingWithConfirmationCompletesNormally() {
+        val session = connected(DmsdpConfig.FileShare(completeTimeoutMillis = 5_000))
+        val id = session.offered("a.txt" to 3, nowMillis = 10_000)
+        session.acceptFileOffer(id, 11_000)
+        val received = session.feed(DmsdpChannel.FILE_DATA, named("a.txt", "abc".toByteArray()), 20_000)
+        assertIs<DmsdpEvent.FileOfferReceived>(received.last())
+        val done = session.confirmFileOfferSaved(id)
+        assertEquals(CrossVectors.FILE_CONTROL_111, done.sends(DmsdpChannel.FILE_CONTROL).single().toHex())
+        assertEquals(DmsdpChannel.FILE_DATA, assertIs<DmsdpAction.Close>(done.filterIsInstance<DmsdpAction.Close>().single()).channel)
+        assertTrue(done.events().isEmpty(), "确认保存后不再报 FileOfferEnded")
+        assertTrue(session.onTick(25_000).isEmpty(), "确认后不再触发 complete 超时")
+        assertTrue(session.confirmFileOfferSaved(id).isEmpty(), "请求已结束，重复确认忽略")
+    }
+
+    @Test
     fun badOffersStopFileShareOnly() {
         val badNames = listOf("", ".", "..", "a/b", "a\\b", "a:b", "a\u0000b", "a‎b", "x".repeat(256), "好".repeat(86))
         val cases = badNames.map { offer(it to 1) } + listOf(

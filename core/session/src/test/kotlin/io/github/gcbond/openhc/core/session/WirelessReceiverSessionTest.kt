@@ -1134,4 +1134,76 @@ class WirelessReceiverSessionTest {
         assertFailsWith<IllegalArgumentException> { Driver().session.startWithDial("不是地址", "Phone", 0L) }
         assertFailsWith<IllegalArgumentException> { Driver().session.startWithDial(WirelessSynthetic.PHONE_BLUETOOTH, " ", 0L) }
     }
+
+    // ---------------- 未处理消息诊断限频 ----------------
+
+    @Test
+    fun unhandledDiagnosticsAreThrottledPerKind() {
+        val d = Driver()
+        d.start()
+        d.connectBluetooth()
+        val control = BluetoothOutput.Note("UnhandledControlMessage(请求，1 个头部，正文 0 字节)")
+        val device = BluetoothOutput.Note("UnhandledDeviceData(module=1, type=17, 0 字节)")
+        d.layers.bluetooth.onFeed = { text ->
+            when (text) {
+                "unhandled-control" -> listOf(control)
+                "unhandled-device" -> listOf(device)
+                else -> emptyList()
+            }
+        }
+        fun diagnostics(text: String): List<SessionEvent.Diagnostic> {
+            val bytes = text.bytes()
+            return d.session.onData(d.btId(WirelessChannel.BLUETOOTH_CONTROL), bytes, 0, bytes.size, d.now)
+                .mapNotNull { (it as? WirelessOutput.Common)?.output as? SessionEvent.Diagnostic }
+        }
+
+        val firstControl = diagnostics("unhandled-control")
+        assertEquals(1, firstControl.size, "首次同类未处理消息放行一条诊断")
+        assertEquals(SessionLayer.NEARBY, firstControl.single().layer)
+        assertEquals(
+            "UnhandledControlMessage(请求，1 个头部，正文 0 字节)",
+            firstControl.single().message,
+        )
+        assertEquals(emptyList(), diagnostics("unhandled-control"), "2 秒窗口内同类消息不再输出诊断")
+        assertEquals(emptyList(), diagnostics("unhandled-control"))
+
+        val firstDevice = diagnostics("unhandled-device")
+        assertEquals(1, firstDevice.size, "另一类未处理消息使用独立 key，窗口内照常放行")
+        assertEquals(SessionLayer.NEARBY, firstDevice.single().layer)
+        assertEquals(
+            "UnhandledDeviceData(module=1, type=17, 0 字节)",
+            firstDevice.single().message,
+        )
+        assertEquals(emptyList(), diagnostics("unhandled-device"), "2 秒窗口内同类设备数据不再输出诊断")
+    }
+
+    private fun endpointIds(session: WirelessReceiverSession): Set<Int> {
+        val field = WirelessReceiverSession::class.java.getDeclaredField("endpoints").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        return (field.get(session) as Map<Int, *>).keys.toSet()
+    }
+
+    @Test
+    fun endpointsAreRemovedOnCloseAndClearedOnStop() {
+        val d = Driver()
+        d.start()
+        d.connectBluetooth()
+        val controlListenerId = d.rfcomm.getValue(WirelessChannel.BLUETOOTH_CONTROL).id
+        val controlId = d.btId(WirelessChannel.BLUETOOTH_CONTROL)
+        assertEquals(setOf(controlListenerId, controlId), endpointIds(d.session))
+
+        d.btData(WirelessChannel.BLUETOOTH_CONTROL, "hello")
+        val authListenerId = d.rfcomm.getValue(WirelessChannel.BLUETOOTH_AUTH).id
+        val authId = d.rfcomm.getValue(WirelessChannel.BLUETOOTH_AUTH).acceptId
+        assertTrue(authListenerId in endpointIds(d.session))
+        d.btListening(WirelessChannel.BLUETOOTH_AUTH, 5)
+        d.btAccepted(WirelessChannel.BLUETOOTH_AUTH)
+        assertEquals(setOf(controlId, authId), endpointIds(d.session), "关闭的监听从 endpoints 移除")
+
+        d.btData(WirelessChannel.BLUETOOTH_AUTH, "hello")
+        d.btData(WirelessChannel.BLUETOOTH_AUTH, "done")
+        d.stop()
+        assertTrue(d.session.isEnded)
+        assertEquals(emptySet(), endpointIds(d.session), "finish 清空 endpoints")
+    }
 }

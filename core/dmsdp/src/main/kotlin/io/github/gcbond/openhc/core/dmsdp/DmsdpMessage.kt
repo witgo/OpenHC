@@ -155,3 +155,29 @@ internal fun dmsdpTriggerMethod(message: DmsdpMessage): String? {
     }
     return message.header("msdp_trigger_method")
 }
+
+/** 数据会话消息的 CSeq：最多 9 位十进制数字；缺失或非法返回 null。 */
+internal fun dmsdpValidCSeq(message: DmsdpMessage): String? {
+    val cseq = message.header("CSeq")
+    return cseq?.takeIf { it.length in 1..MAX_CSEQ_DIGITS && isAsciiDecimal(it) }
+}
+
+/** 数据会话消息的 DataSessionID：十进制整数，可带负号，最多 19 位；缺失或非法返回 null。 */
+internal fun dmsdpValidSessionId(message: DmsdpMessage): String? =
+    message.header("DataSessionID")?.takeIf { SESSION_ID_TOKEN.matches(it) }
+
+/** 对触发、拆除、设参的 200：头部依次是 ServiceID、ServiceType、DataSessionID、CSeq（手机的）。 */
+internal fun dmsdpOkReply(serviceId: String, serviceType: String, sessionId: String, cseq: String): ByteArray =
+    DmsdpMessage.encode(
+        STATUS_LINE_OK,
+        listOf(
+            "ServiceID" to serviceId,
+            "ServiceType" to serviceType,
+            "DataSessionID" to sessionId,
+            "CSeq" to cseq,
+        ),
+    )
+
+private const val MAX_CSEQ_DIGITS = 9
+private const val STATUS_LINE_OK = "DMSDP/1.0 200 OK"
+private val SESSION_ID_TOKEN = Regex("-?[0-9]{1,19}")

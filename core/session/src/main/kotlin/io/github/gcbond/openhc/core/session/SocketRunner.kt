@@ -14,6 +14,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 用 java.net 阻塞 I/O 执行 [SessionLogic] 给出的动作，安卓和电脑通用（不引用安卓类）。
@@ -181,7 +182,32 @@ class SocketRunner(
         override fun closeSocket() = closeQuietly(socket)
     }
 
+    /** 运行态快照（诊断/监控用）：资源与线程数、输入/写队列深度、丢弃与回调失败计数。 */
+    class Snapshot(
+        val activeResources: Int,
+        val closingConnections: Int,
+        val aliveThreads: Int,
+        val inputQueueDepth: Int,
+        val inputQueueCapacity: Int,
+        val pendingWrites: Int,
+        val writeQueueCapacity: Int,
+        val droppedInputs: Long,
+        val writeQueueDrops: Long,
+        val callbackFailures: Long,
+        val extraConnectionsRejected: Long,
+    ) {
+        override fun toString(): String =
+            "执行器[资源=$activeResources，收尾中=${closingConnections}，线程=$aliveThreads，" +
+                "输入队列=$inputQueueDepth/$inputQueueCapacity，待写=$pendingWrites/$writeQueueCapacity，" +
+                "输入丢弃=$droppedInputs，写队列丢弃=$writeQueueDrops，回调失败=$callbackFailures，" +
+                "拒绝多余连接=$extraConnectionsRejected]"
+    }
+
     private val queue = ArrayBlockingQueue<Input>(options.inputQueueCapacity)
+    private val droppedInputs = AtomicLong()
+    private val writeQueueDrops = AtomicLong()
+    private val callbackFailures = AtomicLong()
+    private val extraConnectionsRejected = AtomicLong()
 
     /** 协议线程还在接收外部输入；收尾后置 false，避免生产者无限等待有界队列。 */
     @Volatile
@@ -213,6 +239,36 @@ class SocketRunner(
     @Volatile
     override var failure: Throwable? = null
         private set
+
+    /** 当前运行态快照；任意线程可调用，只读计数和队列深度，不阻塞协议线程。 */
+    fun snapshot(): Snapshot {
+        val active: Int
+        val closing: Int
+        val alive: Int
+        val pending: Int
+        val writeCapacity: Int
+        synchronized(lock) {
+            active = resources.size
+            closing = closingConnections.size
+            val connections = resources.values.filterIsInstance<ConnectionResource>() + closingConnections
+            pending = connections.sumOf { it.writeQueue.size }
+            writeCapacity = connections.size * options.writeQueueCapacity
+            alive = threads.count { it.isAlive } + if (loopThread?.isAlive == true) 1 else 0
+        }
+        return Snapshot(
+            activeResources = active,
+            closingConnections = closing,
+            aliveThreads = alive,
+            inputQueueDepth = queue.size,
+            inputQueueCapacity = options.inputQueueCapacity,
+            pendingWrites = pending,
+            writeQueueCapacity = writeCapacity,
+            droppedInputs = droppedInputs.get(),
+            writeQueueDrops = writeQueueDrops.get(),
+            callbackFailures = callbackFailures.get(),
+            extraConnectionsRejected = extraConnectionsRejected.get(),
+        )
+    }
 
     override val isTerminated: Boolean get() = terminated.count == 0L && loopThread?.isAlive != true
 
@@ -315,6 +371,7 @@ class SocketRunner(
             finishAfterFailure(t)
         } finally {
             acceptingInputs = false
+            drainQueuedInputs()
             closeOpenResources()
             joinThreads()
             forceCloseAll()
@@ -413,6 +470,7 @@ class SocketRunner(
         try {
             events(event)
         } catch (e: Exception) {
+            callbackFailures.incrementAndGet()
             options.log("事件回调抛出异常（${describe(e)}），已忽略")
         }
     }
@@ -536,6 +594,7 @@ class SocketRunner(
         if (connection.closed.get()) return
         ensureWriter(connection)
         if (!connection.writeQueue.offer(Outbound.Bytes(action.bytes))) {
+            writeQueueDrops.incrementAndGet()
             val message = "写队列已满，丢弃 ${action.bytes.size} 字节并关闭连接"
             options.log(message)
             connection.close()
@@ -764,6 +823,7 @@ class SocketRunner(
                     return@newThread
                 }
                 closeQuietly(extra)
+                extraConnectionsRejected.incrementAndGet()
                 rejected++
                 if (rejected <= MAX_REJECT_LOGS) {
                     options.log(
@@ -831,11 +891,13 @@ class SocketRunner(
             try {
                 if (queue.offer(input, 100, TimeUnit.MILLISECONDS)) return
             } catch (e: InterruptedException) {
+                droppedInputs.incrementAndGet()
                 Thread.currentThread().interrupt()
                 releaseInput(input)
                 return
             }
         }
+        droppedInputs.incrementAndGet()
         releaseInput(input)
     }
 
@@ -845,6 +907,14 @@ class SocketRunner(
             is Input.Data -> input.pool.give(input.buffer)
             is Input.Datagram -> input.pool.give(input.buffer)
             else -> Unit
+        }
+    }
+
+    /** 协议线程退出前把队列里还没处理的输入取出并归还读缓冲（异常路径也不丢缓冲计数）。 */
+    private fun drainQueuedInputs() {
+        while (true) {
+            val input = queue.poll() ?: break
+            releaseInput(input)
         }
     }
 

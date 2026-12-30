@@ -310,6 +310,50 @@ class HiSightReceiverTest {
     }
 
     @Test
+    fun rangeCheckRejectsOffsetPlusLengthOverflow() {
+        val s = session()
+        val data = ByteArray(4)
+        val cases: List<Pair<String, () -> Unit>> = listOf(
+            "feedControl" to { s.feedControl(data, 1, Int.MAX_VALUE, 0L) },
+            "feedVideo" to { s.feedVideo(data, 1, Int.MAX_VALUE) },
+            "feedRemoteControl" to { s.feedRemoteControl(data, 1, Int.MAX_VALUE) },
+        )
+        for ((label, action) in cases) {
+            val error = assertFailsWith<IllegalArgumentException>(label) { action() }
+            assertEquals("范围非法", error.message, label)
+        }
+    }
+
+    @Test
+    fun lateSelectionNoteTruncatesAt300Chars() {
+        val phone = Phone()
+        val s = session()
+        negotiate(s, phone, "RTP/AVP/TCP;unicast;server_port=5000")
+
+        val fieldPrefix = "his_extended_field: "
+        assertEquals(20, fieldPrefix.length)
+        val exactBody = fieldPrefix + "k=1;".repeat(69) + "\r\n"
+        val exactVisible = fieldPrefix + "k=1;".repeat(69) + "\\r\\n"
+        assertEquals(300, exactVisible.length)
+        val exactOut = s.feed(phone.request("SET_PARAMETER", 22, exactBody))
+        val exactNote = exactOut.filterIsInstance<HiSightOutput.Note>()
+            .map { it.text }.single { it.startsWith("投屏开始后手机又发来能力选择") }
+        assertEquals("投屏开始后手机又发来能力选择，不重新协商、照常回 200：$exactVisible", exactNote)
+
+        val longerBody = fieldPrefix + "k=1;".repeat(70) + "\r\n"
+        val longerVisible = fieldPrefix + "k=1;".repeat(70) + "\\r\\n"
+        assertEquals(304, longerVisible.length)
+        val longerOut = s.feed(phone.request("SET_PARAMETER", 23, longerBody))
+        val longerNote = longerOut.filterIsInstance<HiSightOutput.Note>()
+            .map { it.text }.single { it.startsWith("投屏开始后手机又发来能力选择") }
+        assertEquals(
+            "投屏开始后手机又发来能力选择，不重新协商、照常回 200：" +
+                longerVisible.take(300) + "…（共 ${longerBody.length} 字符）",
+            longerNote,
+        )
+    }
+
+    @Test
     fun capabilityRequestBeforeEncryptionIsRejected() {
         val phone = Phone()
         val s = session()

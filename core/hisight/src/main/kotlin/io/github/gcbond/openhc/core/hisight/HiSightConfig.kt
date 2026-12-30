@@ -42,6 +42,10 @@ class HiSightConfig(
     val textInput: Boolean = false,
     /** `his_device_type` 里声明的 device_type，默认 4；5 只用于实验。 */
     val deviceType: Int = 4,
+    /** 单个视频 RTP 包允许的最大长度（本机资源限制，不是协议字段）。 */
+    val videoMaxPacketBytes: Long = 10L * 1024 * 1024,
+    /** 未完成的 PES 允许的最大长度（本机资源限制，默认与单个 RTP 包上限一致）。 */
+    val videoMaxPesBytes: Long = videoMaxPacketBytes,
 ) {
     init {
         for ((name, value) in listOf(
@@ -54,5 +58,7 @@ class HiSightConfig(
         require(bitrate == null || bitrate > 0) { "bitrate 必须是正整数" }
         require(!textInput || keyInput) { "textInput 需要同时打开 keyInput" }
         require(deviceType == 4 || deviceType == 5) { "deviceType 只能是 4 或 5" }
+        require(videoMaxPacketBytes in 12..Int.MAX_VALUE) { "videoMaxPacketBytes 超出范围: $videoMaxPacketBytes" }
+        require(videoMaxPesBytes in videoMaxPacketBytes..Int.MAX_VALUE) { "videoMaxPesBytes 不能小于 videoMaxPacketBytes" }
     }
 }

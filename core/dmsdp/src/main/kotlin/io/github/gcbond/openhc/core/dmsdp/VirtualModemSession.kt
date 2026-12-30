@@ -814,7 +814,9 @@ internal class VirtualModemSession(
     }
 
     private fun note(message: String) {
-        out?.event(DmsdpEvent.AudioNote("虚拟 Modem：$message"))
+        val stream = speaker ?: mic
+        val context = stream?.let { "（服务 ${it.serviceId}/${it.serviceType}，会话 ${it.sessionId}）" }.orEmpty()
+        out?.event(DmsdpEvent.AudioNote("虚拟 Modem$context：$message"))
     }
 
     internal companion object {

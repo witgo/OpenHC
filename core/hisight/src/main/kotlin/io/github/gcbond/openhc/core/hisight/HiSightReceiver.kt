@@ -83,7 +83,7 @@ class HiSightReceiver(
 
     // 视频连接（videoLock）
     private val videoLock = Any()
-    private val video = VideoDepacketizer(key, videoSink)
+    private val video = VideoDepacketizer(key, videoSink, config.videoMaxPacketBytes, config.videoMaxPesBytes)
 
     // 回控连接（inputLock；加锁顺序只能是 controlLock → inputLock）
     private val inputLock = Any()
@@ -513,15 +513,15 @@ class HiSightReceiver(
     }
 
     private fun checkRange(data: ByteArray, offset: Int, length: Int) {
-        require(offset >= 0 && length >= 0 && offset + length <= data.size) { "范围非法" }
+        require(offset >= 0 && length >= 0 && offset <= data.size - length) { "范围非法" }
     }
 
     private companion object {
         const val AES128CTR = "aes128ctr"
         const val NOTE_MAX_CHARS = 200
 
-        /** 能力选择原文的说明最多这么多字符（手机的选择一般几百字节）。 */
-        const val SELECTION_NOTE_MAX_CHARS = 1_200
+        /** 能力选择原文的说明最多这么多字符：够看清选了什么，不让对端长文本把日志刷满。 */
+        const val SELECTION_NOTE_MAX_CHARS = 300
 
         /** [visible] 里只写长度的长串。 */
         private val LONG_TOKEN = Regex("[0-9A-Za-z+/]{20,}")

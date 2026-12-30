@@ -214,9 +214,13 @@ class DmsdpConfig(
         val offerTimeoutMillis: Long = 30_000,
         /** 接收中多久没有新数据算停滞，超时回取消。 */
         val idleTimeoutMillis: Long = 60_000,
+        /** 全部收齐后等本地确认保存的时间，超时回取消，避免请求永远挂着。 */
+        val completeTimeoutMillis: Long = 30_000,
     ) {
         init {
-            require(offerTimeoutMillis > 0 && idleTimeoutMillis > 0) { "文件分享时限必须为正" }
+            require(offerTimeoutMillis > 0 && idleTimeoutMillis > 0 && completeTimeoutMillis > 0) {
+                "文件分享时限必须为正"
+            }
         }
     }
 

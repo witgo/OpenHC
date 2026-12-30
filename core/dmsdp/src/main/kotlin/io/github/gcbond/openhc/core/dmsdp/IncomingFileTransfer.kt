@@ -74,7 +74,7 @@ internal class IncomingFileTransfer(
             return when (current.stage) {
                 Stage.OFFERED -> current.offeredAt + options.offerTimeoutMillis
                 Stage.RECEIVING -> current.lastActivity + options.idleTimeoutMillis
-                Stage.COMPLETING -> null
+                Stage.COMPLETING -> current.lastActivity + options.completeTimeoutMillis
             }
         }
 
@@ -305,6 +305,7 @@ internal class IncomingFileTransfer(
             if (current.finished.size == current.files.size) {
                 if (dataBuffer.size > 0) throw MalformedMessageException("清单里的文件都收齐了，后面还有多余数据")
                 current.stage = Stage.COMPLETING
+                current.lastActivity = nowMillis
                 out.event(DmsdpEvent.FileOfferReceived(current.id))
                 return
             }

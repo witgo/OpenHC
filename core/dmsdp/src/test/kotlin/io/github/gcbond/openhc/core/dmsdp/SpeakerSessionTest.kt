@@ -1043,4 +1043,11 @@ class SpeakerSessionTest {
         assertEquals("90", assertIs<DmsdpEvent.AudioSessionEstablished>(answer.single()).dataSessionId)
         assertEquals(listOf("77", "90"), audio.events.filterIsInstance<AudioEvent.Requested>().map { it.stream.dataSessionId })
     }
+
+    @Test
+    fun replyMessageWireFormatIsUnchanged() {
+        val expected = "DMSDP/1.0 200 OK\r\nServiceID: speaker1\r\nServiceType: 3\r\n" +
+            "DataSessionID: -7\r\nCSeq: 123\r\n\r\n"
+        assertContentEquals(expected.toByteArray(Charsets.US_ASCII), SpeakerSession.replyMessage("-7", "123"))
+    }
 }

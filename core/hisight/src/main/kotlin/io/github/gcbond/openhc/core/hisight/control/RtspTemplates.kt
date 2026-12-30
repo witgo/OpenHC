@@ -44,13 +44,15 @@ internal object RtspTemplates {
     fun teardown(cseq: Int): String = "TEARDOWN  RTSP/1.0\r\nCSeq: $cseq\r\n\r\n"
 
     private val WEEKDAYS = arrayOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+    private val dateCalendar = ThreadLocal.withInitial { Calendar.getInstance(Locale.US) }
 
     /**
      * Date 头的取值：本地时间 `yyyy-MM-dd HH:mm:ss`（24 小时制），后接 ` AM ` 或 ` PM `
      * （以 12 点为界）和英文星期缩写，例如 `2026-01-02 13:04:05 PM Fri`。不是 RFC 日期格式。
      */
     fun date(wallClockMillis: Long, timeZone: TimeZone): String {
-        val c = Calendar.getInstance(timeZone, Locale.US)
+        val c = dateCalendar.get()!!
+        c.timeZone = timeZone
         c.timeInMillis = wallClockMillis
         val hour = c.get(Calendar.HOUR_OF_DAY)
         return pad(c.get(Calendar.YEAR), 4) + "-" + pad(c.get(Calendar.MONTH) + 1, 2) + "-" +

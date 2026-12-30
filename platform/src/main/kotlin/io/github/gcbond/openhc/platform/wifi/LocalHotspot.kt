@@ -428,9 +428,13 @@ class LocalHotspotOwner private constructor(context: Context) {
         retire(held)
     }
 
-    /** 不再用的热点对象留到进程结束（原因见 [retired]）。只在工作线程上调用。 */
+    /**
+     * 不再用的热点对象先留着（原因见 [retired]）；超过上限后丢掉最旧的，避免长跑进程无限积累系统对象。
+     * 只在工作线程上调用。
+     */
     private fun retire(held: Any) {
         if (retired.none { it === held }) retired += held
+        while (retired.size > MAX_RETIRED_RESERVATIONS) retired.removeAt(0)
     }
 
     private fun closeQuietly(held: Any) {
@@ -566,6 +570,9 @@ class LocalHotspotOwner private constructor(context: Context) {
         const val STOP_DRAIN_MS = 200L
 
         private const val MIN_GAP_TEXT = "3.5 秒"
+
+        /** 不再用的系统热点对象最多保留几个：既留住最近几次防误关，又不随连接次数无限增长。 */
+        private const val MAX_RETIRED_RESERVATIONS = 8
 
         /** 申请热点的系统调用多久没返回就记下它卡在哪里，之后每隔多久再记一次。 */
         private const val CALL_WATCH_FIRST_MS = 3_000L

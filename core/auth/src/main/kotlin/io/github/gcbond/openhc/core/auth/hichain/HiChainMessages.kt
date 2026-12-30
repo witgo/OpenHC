@@ -62,6 +62,11 @@ internal object HiChainLimits {
 internal class KeyAgreementVersion(val first: Long, val second: Long, val third: Long) {
     override fun toString(): String = "$first.$second.$third"
 
+    override fun equals(other: Any?): Boolean =
+        other is KeyAgreementVersion && first == other.first && second == other.second && third == other.third
+
+    override fun hashCode(): Int = 31 * (31 * first.hashCode() + second.hashCode()) + third.hashCode()
+
     private fun parts() = longArrayOf(first, second, third)
 
     fun compareTo(other: KeyAgreementVersion): Int {

@@ -89,6 +89,20 @@ class ControlBasicsTest {
     }
 
     @Test
+    fun dateReusesCalendarAcrossTimeZonesAndCalls() {
+        val millis = 1767312000000L
+        val utc = TimeZone.getTimeZone("UTC")
+        val gmt8 = TimeZone.getTimeZone("GMT+08:00")
+        val gmt5West = TimeZone.getTimeZone("GMT-05:00")
+        assertEquals("2026-01-02 00:00:00 AM Fri", RtspTemplates.date(millis, utc))
+        assertEquals("2026-01-02 08:00:00 AM Fri", RtspTemplates.date(millis, gmt8))
+        assertEquals("2026-01-01 19:00:00 PM Thu", RtspTemplates.date(millis, gmt5West))
+        assertEquals("2026-01-02 08:00:00 AM Fri", RtspTemplates.date(millis, gmt8), "切回原时区不应残留上次的时区或字段")
+        assertEquals("2026-01-03 08:00:00 AM Sat", RtspTemplates.date(millis + 86_400_000L, gmt8))
+        assertEquals("2025-12-31 08:00:00 AM Wed", RtspTemplates.date(millis - 2 * 86_400_000L, gmt8), "跨年仍按年月日重新算")
+    }
+
+    @Test
     fun parameterLines() {
         assertEquals(listOf("a", "b"), ParameterText.lines(ascii("a\r\nb\r\n\r\n\r\n")))
         assertEquals(emptyList(), ParameterText.lines(ascii("\r\n")))

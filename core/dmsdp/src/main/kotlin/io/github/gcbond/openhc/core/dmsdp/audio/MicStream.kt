@@ -12,8 +12,25 @@ enum class MicCodec(val paraValue: Int, val label: String) {
     /** 车机在 OPTIONS 里写的 `Codec` 头：压缩编码写 1，PCM 写 0。 */
     val compressedFlag: Int get() = if (this == AAC) 1 else 0
 
+    /** 转成扬声器那套 `AudioCodec`（wire 编号：0=PCM，1=AAC），避免跨协议直接传裸数字。 */
+    fun toAudioCodec(): AudioCodec = when (this) {
+        AAC -> AudioCodec.AAC
+        PCM -> AudioCodec.PCM
+    }
+
     companion object {
         fun fromPara(value: Int): MicCodec? = entries.firstOrNull { it.paraValue == value }
+
+        fun fromCompressedFlag(flag: Int): MicCodec? = when (flag) {
+            0 -> PCM
+            1 -> AAC
+            else -> null
+        }
+
+        fun fromAudioCodec(codec: AudioCodec): MicCodec = when (codec) {
+            AudioCodec.PCM -> PCM
+            AudioCodec.AAC -> AAC
+        }
     }
 }
 

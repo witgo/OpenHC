@@ -22,6 +22,9 @@ internal class TunInterface(private val descriptor: ParcelFileDescriptor) : Pack
     private val fd: FileDescriptor = descriptor.fileDescriptor
     private val wakeRead: FileDescriptor
     private val wakeWrite: FileDescriptor
+    private val pollFds: Array<StructPollfd>
+    private val tunPoll: StructPollfd
+    private val wakePoll: StructPollfd
     private val lock = Any()
 
     init {
@@ -30,19 +33,24 @@ internal class TunInterface(private val descriptor: ParcelFileDescriptor) : Pack
         } catch (e: ErrnoException) {
             throw IOException("建唤醒管道失败", e)
         }
-        wakeRead = pipe[0]
-        wakeWrite = pipe[1]
+        try {
+            wakeRead = pipe[0]
+            wakeWrite = pipe[1]
+            tunPoll = StructPollfd().apply {
+                fd = this@TunInterface.fd
+                events = OsConstants.POLLIN.toShort()
+            }
+            wakePoll = StructPollfd().apply {
+                fd = wakeRead
+                events = OsConstants.POLLIN.toShort()
+            }
+            pollFds = arrayOf(tunPoll, wakePoll)
+        } catch (t: Throwable) {
+            closeQuietly(pipe[0])
+            closeQuietly(pipe[1])
+            throw t
+        }
     }
-
-    private val tunPoll = StructPollfd().apply {
-        fd = fd
-        events = OsConstants.POLLIN.toShort()
-    }
-    private val wakePoll = StructPollfd().apply {
-        fd = wakeRead
-        events = OsConstants.POLLIN.toShort()
-    }
-    private val pollFds = arrayOf(tunPoll, wakePoll)
 
     @Volatile
     private var woken = false

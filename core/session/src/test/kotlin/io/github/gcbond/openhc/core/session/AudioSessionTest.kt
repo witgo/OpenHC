@@ -142,7 +142,7 @@ class AudioSessionTest {
         assertEquals(listOf(data), out.filterIsInstance<SessionAction.Listen>(), "只开一个监听")
         assertEquals(Synthetic.LOCAL_IP, data.host)
         assertEquals(0, data.port % 2, "数据端口是偶数")
-        assertTrue(data.port in 20_000..59_998)
+        assertTrue(data.port in 20_000..29_998)
         assertTrue(out.indexOf(data) > out.indexOfFirst { it is SessionAction.Write }, "先写 200 再开监听")
         assertTrue("dmsdp.audioListenersReady(${data.port})" !in d.layers.calls, "监听开好之前不发 SETUP")
 

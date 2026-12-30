@@ -291,7 +291,7 @@ internal class MicSession(
     private fun onAudioParameter(message: DmsdpMessage) {
         val cseq = validCSeq(message) ?: return
         val active = current
-        val sessionId = message.header(DATA_SESSION_ID)?.takeIf { SESSION_ID.matches(it) }
+        val sessionId = dmsdpValidSessionId(message)
             ?: active?.parameters?.dataSessionId ?: "0"
         reply(sessionId, cseq)
         if (active == null || active.parameters.dataSessionId != sessionId) {
@@ -381,8 +381,8 @@ internal class MicSession(
     }
 
     private fun validCSeq(message: DmsdpMessage): String? {
-        val cseq = message.header(CSEQ)
-        if (cseq == null || cseq.length > MAX_CSEQ_DIGITS || !isAsciiDecimal(cseq)) {
+        val cseq = dmsdpValidCSeq(message)
+        if (cseq == null) {
             note(null, "麦克风会话消息缺少有效的 CSeq，没有应答")
             return null
         }
@@ -390,8 +390,8 @@ internal class MicSession(
     }
 
     private fun validSessionId(message: DmsdpMessage): String? {
-        val id = message.header(DATA_SESSION_ID)
-        if (id == null || !SESSION_ID.matches(id)) {
+        val id = dmsdpValidSessionId(message)
+        if (id == null) {
             note(null, "麦克风会话消息缺少有效的 DataSessionID，没有应答")
             return null
         }
@@ -444,20 +444,11 @@ internal class MicSession(
         /** 一个 AAC-LC 帧的采样数。 */
         const val AAC_FRAME_SAMPLES = 1024
 
-        private const val MAX_CSEQ_DIGITS = 9
         private const val MAX_LISTENER_FAILURE_NOTES = 3
-        private val SESSION_ID = Regex("-?[0-9]{1,19}")
 
         /** 对触发、拆除、设参的 200：头部依次是 ServiceID、ServiceType、DataSessionID、CSeq（手机的）。 */
-        fun replyMessage(sessionId: String, cseq: String): ByteArray = DmsdpMessage.encode(
-            STATUS_OK,
-            listOf(
-                SERVICE_ID to DmsdpConfig.MIC_SERVICE_ID,
-                SERVICE_TYPE to DATA_SERVICE_TYPE,
-                DATA_SESSION_ID to sessionId,
-                CSEQ to cseq,
-            ),
-        )
+        fun replyMessage(sessionId: String, cseq: String): ByteArray =
+            dmsdpOkReply(DmsdpConfig.MIC_SERVICE_ID, DATA_SERVICE_TYPE, sessionId, cseq)
 
         /**
          * 车机的能力协商请求。头部顺序：ServiceID、ServiceType、DataSessionID、CSeq、CryptoVer、CryptoAbility、

@@ -468,4 +468,43 @@ class VirtualModemFlowTest {
         assertEquals(21L, stopped.summary.audioMillis, "1024 采样 @48kHz → 21ms")
         assertEquals(2L, stopped.summary.dropped, "未推流一次 + 无端口一次")
     }
+
+    /** note 带上当前会话的服务与会话上下文：扬声器优先于麦克风，两者都没有时不带上下文。 */
+    @Test
+    fun notesIncludeCurrentStreamContext() {
+        speakerRequest("OPTIONS")
+        session.virtualModemSpeakersReady(42004)
+        val speakerRepeat = session.virtualModemSpeakersReady(42005)
+        assertEquals(
+            "虚拟 Modem（服务 virmodemspeaker1/10，会话 -44）：虚拟 Modem 扬声器端口重复就绪（state=LISTENING），忽略",
+            speakerRepeat.filterIsInstance<DmsdpEvent.AudioNote>().single().message,
+        )
+
+        session = connect()
+        request("SET_PARAMETER", "", "msdp_trigger_method: OPTIONS\r\n", id = -42)
+        session.virtualModemMicReady(42000)
+        val micRepeat = session.virtualModemMicReady(42001)
+        assertEquals(
+            "虚拟 Modem（服务 virmodemmic1/9，会话 -42）：虚拟 Modem 麦克风端口重复就绪（state=LISTENING），忽略",
+            micRepeat.filterIsInstance<DmsdpEvent.AudioNote>().single().message,
+        )
+
+        session = connect()
+        speakerRequest("OPTIONS")
+        request("SET_PARAMETER", "", "msdp_trigger_method: OPTIONS\r\n", id = -42)
+        session.virtualModemMicReady(42000)
+        val micWithSpeaker = session.virtualModemMicReady(42001)
+        assertTrue(
+            micWithSpeaker.filterIsInstance<DmsdpEvent.AudioNote>().single().message
+                .startsWith("虚拟 Modem（服务 virmodemspeaker1/10，会话 -44）："),
+            "同时存在扬声器和麦克风时取当前 speaker",
+        )
+
+        session = connect()
+        val noStream = session.virtualModemSpeakersReady(42004)
+        assertEquals(
+            "虚拟 Modem：虚拟 Modem 扬声器端口开好时已经没有等它的 SETUP，关掉",
+            noStream.filterIsInstance<DmsdpEvent.AudioNote>().single().message,
+        )
+    }
 }

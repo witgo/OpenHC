@@ -477,26 +477,11 @@ class NearbySession(
         "NearbySession(${link.name}, 握手完成=$handshakeComplete, 加密=$encrypted, 已作废=$closed)"
 
     companion object {
-        /** carInfo 控制传输的 bmRequestType：主机到设备、厂商请求、目标为设备。 */
-        const val CAR_INFO_REQUEST_TYPE = 0x40
-
-        /** carInfo 控制传输的 bRequest。 */
-        const val CAR_INFO_REQUEST = 0x34
-
-        /** carInfo 控制传输的 wValue。 */
-        const val CAR_INFO_VALUE = 0
-
-        /** carInfo 控制传输的 wIndex。 */
-        const val CAR_INFO_INDEX = 0xA0
-
-        /** carInfo 的长度（控制传输的 wLength）。 */
+        /** carInfo 的长度（控制传输的 wLength）。控制请求具体字段见 platform 的 UsbControlRequest。 */
         const val CAR_INFO_LENGTH = 91
 
         /** 有线连接时控制通道的通道号。 */
         const val CHANNEL_USB = 6
-
-        /** 无线连接：经典蓝牙控制通道的通道号。 */
-        const val CHANNEL_BLUETOOTH = 2
 
         /** 无线连接：WiFi 控制通道（也是数据通道协商里请求的数据通道）的通道号。 */
         const val CHANNEL_WIFI = 3
@@ -507,9 +492,8 @@ class NearbySession(
         /** 手机的 RFCOMM 子通道请求没带 uuid 时用的 UUID。 */
         val DEFAULT_SUBCHANNEL_UUID: UUID = UUID.fromString("0000FE36-0000-1000-8000-00805F9B34FB")
 
-        /** 数据通道协商里的角色：1 = 组主，2 = 组成员。车机只当组主。 */
+        /** 数据通道协商里的角色：1 = 组主。车机只当组主。 */
         const val ROLE_GROUP_OWNER = 1
-        const val ROLE_GROUP_CLIENT = 2
 
         /** RFCOMM 通道号的上限。 */
         const val MAX_RFCOMM_CHANNEL = 30

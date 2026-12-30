@@ -119,6 +119,55 @@ class ProtocolHardeningTest {
     }
 
     @Test
+    fun pakeRepeatedStartWithFreshParsedRequestIsIdempotent() {
+        val random = SequenceRandom("pake-fresh-start")
+        val server = newPakeServer(random)
+        val first = server.startResponse(pakeStartRequest())
+        val drawn = random.drawn
+        val retry = PakeStartRequest(
+            KeyAgreementVersion.parse("1.0.0"),
+            KeyAgreementVersion.parse("1.0.0"),
+            HcOperation.BIND,
+        )
+        assertSame(first, server.startResponse(retry), "相同内容的新请求对象重发应返回缓存应答")
+        assertEquals(drawn, random.drawn)
+    }
+
+    @Test
+    fun pakeChangedCachedStartAndEndRequestsAreRejected() {
+        val random = SequenceRandom("pake-changed")
+        val server = newPakeServer(random)
+        val start = pakeStartRequest()
+        val startResponse = server.startResponse(start)
+        val drawnAfterStart = random.drawn
+        val changedStart = PakeStartRequest(start.current, start.minimum, HcOperation.AUTH_KEY_AGREEMENT)
+        assertEquals(
+            HcError.PROTOCOL_STATE_ERROR,
+            assertFailsWith<HcFailure> { server.startResponse(changedStart) }.error,
+        )
+        assertSame(startResponse, server.startResponse(start))
+        assertEquals(drawnAfterStart, random.drawn)
+
+        val endRequest = pakeEndRequest(Synthetic.PIN, startResponse)
+        val endResponse = server.endResponse(endRequest)
+        val drawnAfterEnd = random.drawn
+        fun mutate(bytes: ByteArray) = bytes.copyOf().also { it[0] = (it[0] + 1).toByte() }
+        val variants = listOf(
+            PakeEndRequest(mutate(endRequest.challenge), endRequest.epk, endRequest.kcf),
+            PakeEndRequest(endRequest.challenge, mutate(endRequest.epk), endRequest.kcf),
+            PakeEndRequest(endRequest.challenge, endRequest.epk, mutate(endRequest.kcf)),
+        )
+        for (bad in variants) {
+            assertEquals(
+                HcError.PROTOCOL_STATE_ERROR,
+                assertFailsWith<HcFailure> { server.endResponse(bad) }.error,
+            )
+        }
+        assertSame(endResponse, server.endResponse(endRequest))
+        assertEquals(drawnAfterEnd, random.drawn)
+    }
+
+    @Test
     fun pakeRepeatedEndReturnsCachedResponseWithoutRecomputing() {
         val random = SequenceRandom("pake-repeat-end")
         val server = newPakeServer(random)
@@ -155,6 +204,8 @@ class ProtocolHardeningTest {
 
         assertEquals(startResponse, field(server, "cachedStartResponse"))
         assertEquals(endResponse, field(server, "cachedEndResponse"))
+        assertNotNull(field(server, "cachedStartRequest"))
+        assertNotNull(field(server, "cachedEndRequest"))
         assertNotAllZero(server.selfChallenge, "selfChallenge")
         assertNotAllZero(server.peerChallenge, "peerChallenge")
         assertNotAllZero(server.sessionKey, "sessionKey")
@@ -172,6 +223,8 @@ class ProtocolHardeningTest {
         for ((name, bytes) in refs) assertAllZero(bytes, "PakeServer.$name")
         assertNull(field(server, "cachedStartResponse"))
         assertNull(field(server, "cachedEndResponse"))
+        assertNull(field(server, "cachedStartRequest"))
+        assertNull(field(server, "cachedEndRequest"))
         assertEquals(
             HcError.PROTOCOL_STATE_ERROR,
             assertFailsWith<HcFailure> { server.startResponse(startRequest) }.error,
@@ -231,11 +284,54 @@ class ProtocolHardeningTest {
     }
 
     @Test
+    fun stsRepeatedStartWithFreshParsedRequestIsIdempotent() {
+        val fixture = stsFixture("sts-fresh-start")
+        val start = fixture.startRequest
+        val retry = StsStartRequest(
+            KeyAgreementVersion.parse("1.0.0"),
+            KeyAgreementVersion.parse("1.0.0"),
+            start.operationCode,
+            start.challenge.copyOf(),
+            start.epk.copyOf(),
+        )
+        assertSame(fixture.startResponse, fixture.server.startResponse(retry), "相同内容的新请求对象重发应返回缓存应答")
+    }
+
+    @Test
+    fun stsChangedCachedRequestsAreRejected() {
+        val fixture = stsFixture("sts-changed")
+        val start = fixture.startRequest
+        fun mutate(bytes: ByteArray) = bytes.copyOf().also { it[0] = (it[0] + 1).toByte() }
+        val alteredStarts = listOf(
+            StsStartRequest(KeyAgreementVersion.parse("1.0.1"), start.minimum, start.operationCode, start.challenge, start.epk),
+            StsStartRequest(start.current, KeyAgreementVersion.parse("0.9.9"), start.operationCode, start.challenge, start.epk),
+            StsStartRequest(start.current, start.minimum, start.operationCode + 1, start.challenge, start.epk),
+            StsStartRequest(start.current, start.minimum, start.operationCode, mutate(start.challenge), start.epk),
+            StsStartRequest(start.current, start.minimum, start.operationCode, start.challenge, mutate(start.epk)),
+        )
+        for (bad in alteredStarts) {
+            assertEquals(
+                HcError.PROTOCOL_STATE_ERROR,
+                assertFailsWith<HcFailure> { fixture.server.startResponse(bad) }.error,
+            )
+        }
+        assertSame(fixture.startResponse, fixture.server.startResponse(start))
+        val changedEnd = StsEndRequest(mutate(fixture.endRequest.authData))
+        assertEquals(
+            HcError.PROTOCOL_STATE_ERROR,
+            assertFailsWith<HcFailure> { fixture.server.endResponse(changedEnd) }.error,
+        )
+        assertSame(fixture.endResponse, fixture.server.endResponse(fixture.endRequest))
+    }
+
+    @Test
     fun stsWipeZerosKeysAndClearsCache() {
         val fixture = stsFixture("sts-wipe")
         val server = fixture.server
         assertNotNull(field(server, "cachedStartResponse"))
         assertNotNull(field(server, "cachedEndResponse"))
+        assertNotNull(field(server, "cachedStartRequest"))
+        assertNotNull(field(server, "cachedEndRequest"))
         assertNotAllZero(server.serviceKey, "serviceKey")
         val privateFields = listOf(
             "selfEphemeralPrivate",
@@ -255,6 +351,8 @@ class ProtocolHardeningTest {
         for ((name, bytes) in refs) assertAllZero(bytes, "StsServer.$name")
         assertNull(field(server, "cachedStartResponse"))
         assertNull(field(server, "cachedEndResponse"))
+        assertNull(field(server, "cachedStartRequest"))
+        assertNull(field(server, "cachedEndRequest"))
         assertEquals(
             HcError.PROTOCOL_STATE_ERROR,
             assertFailsWith<HcFailure> { server.startResponse(fixture.startRequest) }.error,

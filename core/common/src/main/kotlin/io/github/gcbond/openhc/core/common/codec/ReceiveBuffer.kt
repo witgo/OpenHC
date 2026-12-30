@@ -83,10 +83,11 @@ class ReceiveBuffer(initialCapacity: Int = DEFAULT_CAPACITY) {
         if (start == end) clear()
     }
 
-    /** 丢掉全部未取走的字节。 */
+    /** 丢掉全部未取走的字节；曾扩容过大缓冲时缩回默认容量，避免长会话一直占着大数组。 */
     fun clear() {
         start = 0
         end = 0
+        if (buf.size > SHRINK_THRESHOLD_BYTES) buf = ByteArray(DEFAULT_CAPACITY)
     }
 
     private fun makeRoom(length: Int) {
@@ -115,5 +116,8 @@ class ReceiveBuffer(initialCapacity: Int = DEFAULT_CAPACITY) {
     companion object {
         /** 默认初始容量（字节）。 */
         const val DEFAULT_CAPACITY = 256
+
+        /** 清空时缓冲超过这么大就缩回默认容量。 */
+        private const val SHRINK_THRESHOLD_BYTES = 64 * 1024
     }
 }

@@ -49,6 +49,8 @@ class NearbyGattResponder(
     }
 
     private val clients = HashMap<String, Client>()
+    private var rejectedConnections = 0
+    private var rejectedPreparedWrites = 0
 
     /**
      * 一个客户端连上了。同一地址再次连上会丢掉它上次留下的 CCCD 和分段写状态；
@@ -56,7 +58,10 @@ class NearbyGattResponder(
      */
     @Synchronized
     fun connected(client: String): Boolean {
-        if (client !in clients && clients.size >= maxClients) return false
+        if (client !in clients && clients.size >= maxClients) {
+            rejectedConnections++
+            return false
+        }
         clients[client] = Client()
         return true
     }
@@ -74,6 +79,14 @@ class NearbyGattResponder(
 
     /** 当前连着的客户端数。 */
     val connectedCount: Int @Synchronized get() = clients.size
+
+    /** 因达到 [maxClients] 被拒绝的新客户端累计次数（监控/诊断用）。 */
+    @Synchronized
+    fun rejectedConnectionCount(): Int = rejectedConnections
+
+    /** 因分段写缓存超限或客户端状态已满被拒绝的写请求累计次数（监控/诊断用）。 */
+    @Synchronized
+    fun rejectedPreparedWriteCount(): Int = rejectedPreparedWrites
 
     @Synchronized
     fun readCharacteristic(client: String, characteristic: UUID, offset: Int): Reply {
@@ -93,16 +106,23 @@ class NearbyGattResponder(
             return Write(Reply(STATUS_SUCCESS, data), characteristic, data)
         }
         val state = clientFor(client)
-            ?: return Write(Reply(STATUS_PREPARE_QUEUE_FULL, null), characteristic, null)
+            ?: run {
+                rejectedPreparedWrites++
+                return Write(Reply(STATUS_PREPARE_QUEUE_FULL, null), characteristic, null)
+            }
         // 先校验、后修改状态：新特征的请求被拒绝时不破坏之前已合法的准备数据。
         if (state.preparedFor != null && state.preparedFor != characteristic) {
             if (offset != 0) return Write(Reply(STATUS_INVALID_OFFSET, null), characteristic, null)
-            if (data.size > maxPreparedBytes) return Write(Reply(STATUS_PREPARE_QUEUE_FULL, null), characteristic, null)
+            if (data.size > maxPreparedBytes) {
+                rejectedPreparedWrites++
+                return Write(Reply(STATUS_PREPARE_QUEUE_FULL, null), characteristic, null)
+            }
             state.reset()
         }
         if (offset != state.prepared.size()) return Write(Reply(STATUS_INVALID_OFFSET, null), characteristic, null)
         if (state.prepared.size() + data.size > maxPreparedBytes) {
             state.reset()
+            rejectedPreparedWrites++
             return Write(Reply(STATUS_PREPARE_QUEUE_FULL, null), characteristic, null)
         }
         state.preparedFor = characteristic
