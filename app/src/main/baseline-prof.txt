@@ -1,0 +1,5 @@
+# 启动关键路径基线配置（ART baseline profile）。
+# 目前列出冷启动必经入口，正式发布前应在实车上用 Macrobenchmark 采集并替换为完整 profile。
+HPLio/github/gcbond/openhc/OpenHcApp;->onCreate()V
+HPLio/github/gcbond/openhc/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HPLio/github/gcbond/openhc/MainActivity;->onResume()V

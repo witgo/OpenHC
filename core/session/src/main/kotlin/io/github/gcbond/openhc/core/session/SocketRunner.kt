@@ -168,6 +168,16 @@ class SocketRunner(
 
     private class UdpResource(id: Int, val socket: DatagramSocket, buffers: Int, size: Int) : Resource(id) {
         val pool = BufferPool(buffers, size)
+
+        /** 经 connect 的 socket 发送时复用的数据报（只在协议线程上用）。 */
+        val sendPacket = DatagramPacket(ByteArray(0), 0)
+
+        /** 不 connect、逐包指定目标时复用的数据报和上次解析出的目标地址（只在协议线程上用）。 */
+        val sendToPacket = DatagramPacket(ByteArray(0), 0)
+        var targetHost: String? = null
+        var targetPort = -1
+        var targetAddress: InetSocketAddress? = null
+
         override fun closeSocket() = closeQuietly(socket)
     }
 
@@ -597,9 +607,19 @@ class SocketRunner(
     private fun sendDatagramTo(action: SessionAction.SendDatagramTo) {
         val udp = lookup(action.id) as? UdpResource ?: return
         try {
-            val address = InetSocketAddress(InetAddress.getByName(action.host), action.port)
-            udp.socket.send(DatagramPacket(action.bytes, action.bytes.size, address))
+            val address = targetAddress(udp, action.host, action.port)
+            val packet = udp.sendToPacket
+            packet.setData(action.bytes, 0, action.bytes.size)
+            packet.address = address.address
+            packet.port = address.port
+            udp.socket.send(packet)
         } catch (e: IOException) {
+            if (!udp.closed.get()) {
+                val message = "发 UDP 数据报（${action.host}:${action.port}）失败：${describe(e)}"
+                immediate.add { session.onIoError(action.id, message, now()) }
+            }
+        } catch (e: IllegalArgumentException) {
+            // 端口越界等地址非法：同样按 UDP 发送失败上报，不能让异常逃到协议线程。
             if (!udp.closed.get()) {
                 val message = "发 UDP 数据报（${action.host}:${action.port}）失败：${describe(e)}"
                 immediate.add { session.onIoError(action.id, message, now()) }
@@ -607,10 +627,23 @@ class SocketRunner(
         }
     }
 
+    /** 同一个目标地址复用解析结果（虚拟 Modem 通话上行每 20ms 一包，不必每包做地址解析和对象分配）。 */
+    private fun targetAddress(udp: UdpResource, host: String, port: Int): InetSocketAddress {
+        val cached = udp.targetAddress
+        if (cached != null && udp.targetHost == host && udp.targetPort == port) return cached
+        val resolved = InetSocketAddress(InetAddress.getByName(host), port)
+        udp.targetHost = host
+        udp.targetPort = port
+        udp.targetAddress = resolved
+        return resolved
+    }
+
     private fun sendDatagram(action: SessionAction.SendDatagram) {
         val udp = lookup(action.id) as? UdpResource ?: return
         try {
-            udp.socket.send(DatagramPacket(action.bytes, action.bytes.size))
+            val packet = udp.sendPacket
+            packet.setData(action.bytes, 0, action.bytes.size)
+            udp.socket.send(packet)
         } catch (e: IOException) {
             if (!udp.closed.get()) {
                 val message = "发 UDP 数据报失败：${describe(e)}"

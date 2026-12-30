@@ -8,13 +8,16 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -631,6 +634,398 @@ class SocketRunnerTest {
             assertTrue(runner.isTerminated)
             assertNull(runner.failure)
             assertEquals(listOf("start", "connected 1", "stop"), session.calls)
+        }
+    }
+
+    private fun receiveDatagram(socket: DatagramSocket): ByteArray {
+        val packet = DatagramPacket(ByteArray(4096), 4096)
+        socket.receive(packet)
+        return packet.data.copyOf(packet.length)
+    }
+
+    /**
+     * 用例描述：绑定的 UDP socket 向同一目标连续发送多个不同长度/内容的数据报，复用的发送数据报长度与内容都正确
+     * 预制条件：本机回环上有接收端 socket；会话绑定一个本地端口为 0 的 UDP socket
+     * 输入参数：3 个长度依次为 1、37、1400 字节且内容各不相同的数据报，目标相同（同 host、同 port）
+     * 预期结果：接收端按顺序收到全部 3 个数据报，长度与字节内容逐一精确匹配，会话无 onIoError
+     *
+     * Given：
+     *  1. 接收端 DatagramSocket 绑在 127.0.0.1 的临时端口上
+     *  2. 会话启动时执行 BindUdp，绑好后在 onListening 回调里连续发出 3 个 SendDatagramTo
+     * When：
+     *  执行：SocketRunner 协议线程执行 3 个 SendDatagramTo
+     * Then：
+     *  1. 接收端收到 3 个数据报，每个 length 与期望长度一致
+     *  2. 每个数据报内容与期望字节逐一相等（验证复用的 DatagramPacket.setData 更新了数据与长度）
+     *  3. 会话调用序列只有 start、listening 1、stop，没有 error
+     */
+    @Test
+    fun `同一目标连续发送多个不同长度的数据报内容精确匹配`() {
+        DatagramSocket(InetSocketAddress("127.0.0.1", 0)).use { phone ->
+            phone.soTimeout = 5_000
+            val payloads = listOf(
+                ByteArray(1) { 0x5A },
+                ByteArray(37) { (it * 7).toByte() },
+                ByteArray(1400) { (it % 251).toByte() },
+            )
+            val session = ScriptedSession()
+            session.onStart = { listOf(SessionAction.BindUdp(1, SessionChannel.KEEPALIVE, "127.0.0.1", 0)) }
+            session.onListen = { _, _ ->
+                payloads.map { SessionAction.SendDatagramTo(1, "127.0.0.1", phone.localPort, it) }
+            }
+            val runner = runner(session)
+
+            for ((index, expected) in payloads.withIndex()) {
+                val packet = DatagramPacket(ByteArray(4096), 4096)
+                phone.receive(packet)
+                assertEquals(expected.size, packet.length, "第 ${index + 1} 个数据报长度")
+                assertContentEquals(expected, packet.data.copyOf(packet.length), "第 ${index + 1} 个数据报内容")
+            }
+            runner.close()
+            assertTrue(runner.isTerminated)
+            assertEquals(listOf("start", "listening 1", "stop"), session.calls)
+        }
+    }
+
+    /**
+     * 用例描述：同一 UDP socket 依次向目标 A、目标 B、再回到目标 A 发送，验证缓存目标地址随端口切换更新且不串包不丢包
+     * 预制条件：本机回环上有 A、B 两个不同端口的接收端 socket；会话绑定一个本地端口为 0 的 UDP socket
+     * 输入参数：A1（2 字节）、B1（5 字节）、A2（64 字节，内容与 A1 不同）
+     * 预期结果：A 按顺序收到 A1、A2 且没有额外数据报；B 只收到 B1 且没有额外数据报；会话无 onIoError
+     *
+     * Given：
+     *  1. 接收端 A、B 分别绑在 127.0.0.1 的两个不同临时端口上
+     *  2. 会话启动时执行 BindUdp，绑好后在 onListening 回调里依次发 A1 → B1 → A2
+     * When：
+     *  执行：SocketRunner 协议线程执行 3 个 SendDatagramTo（目标端口在 A/B 间切换）
+     * Then：
+     *  1. A 收到的第一包内容等于 A1、第二包等于 A2，长度分别精确为 2 和 64
+     *  2. B 收到的包内容等于 B1，长度精确为 5
+     *  3. 两个接收端在短超时内都收不到多余的包（不串包、不重复）
+     *  4. 会话调用序列为 start、listening 1、stop，没有 error
+     */
+    @Test
+    fun `目标切换后缓存地址更新且来回发送都正确`() {
+        DatagramSocket(InetSocketAddress("127.0.0.1", 0)).use { receiverA ->
+            DatagramSocket(InetSocketAddress("127.0.0.1", 0)).use { receiverB ->
+                receiverA.soTimeout = 5_000
+                receiverB.soTimeout = 5_000
+                val toA1 = "A1".bytes()
+                val toB1 = "B-one".bytes()
+                val toA2 = ByteArray(64) { (it + 1).toByte() }
+                val session = ScriptedSession()
+                session.onStart = { listOf(SessionAction.BindUdp(1, SessionChannel.KEEPALIVE, "127.0.0.1", 0)) }
+                session.onListen = { _, _ ->
+                    listOf(
+                        SessionAction.SendDatagramTo(1, "127.0.0.1", receiverA.localPort, toA1),
+                        SessionAction.SendDatagramTo(1, "127.0.0.1", receiverB.localPort, toB1),
+                        SessionAction.SendDatagramTo(1, "127.0.0.1", receiverA.localPort, toA2),
+                    )
+                }
+                val runner = runner(session)
+
+                assertContentEquals(toA1, receiveDatagram(receiverA), "A 的第一个数据报")
+                assertContentEquals(toB1, receiveDatagram(receiverB), "B 的唯一数据报")
+                assertContentEquals(toA2, receiveDatagram(receiverA), "A 的第二个数据报")
+                receiverA.soTimeout = 200
+                receiverB.soTimeout = 200
+                assertFailsWith<SocketTimeoutException>("A 不应收到多余数据报") {
+                    receiveDatagram(receiverA)
+                }
+                assertFailsWith<SocketTimeoutException>("B 不应收到多余数据报") {
+                    receiveDatagram(receiverB)
+                }
+                runner.close()
+                assertTrue(runner.isTerminated)
+                assertEquals(listOf("start", "listening 1", "stop"), session.calls)
+            }
+        }
+    }
+
+    /**
+     * 用例描述：同一 UDP socket 在同一端口上切换目标主机地址（127.0.0.1 ↔ 127.0.0.2），验证主机变化时重新解析并准确送达对应地址
+     * 预制条件：同一端口上分别在 127.0.0.1、127.0.0.2 绑两个接收端 socket（Linux 回环 127.0.0.0/8 均为本机）；
+     *          会话绑定一个 UDP socket
+     * 输入参数：目标 host=127.0.0.1 与 host=127.0.0.2，port 相同
+     * 预期结果：127.0.0.1 的接收端只收到第一个数据报，127.0.0.2 的接收端只收到第二个数据报，内容与长度精确匹配
+     *
+     * Given：
+     *  1. 接收端 A 绑在 127.0.0.1:port、接收端 B 绑在 127.0.0.2:port（同一端口）
+     *  2. 会话启动时执行 BindUdp，绑好后依次发往 127.0.0.1:port 和 127.0.0.2:port
+     * When：
+     *  执行：SocketRunner 协议线程执行 2 个 SendDatagramTo（仅 host 不同、port 相同）
+     * Then：
+     *  1. A 收到的包长度精确为 11 且内容等于第一个数据报
+     *  2. B 收到的包长度精确为 29 且内容等于第二个数据报（主机切换后缓存的地址确实更新为 127.0.0.2）
+     *  3. 两个接收端在短超时内都收不到多余的包
+     *  4. 会话调用序列为 start、listening 1、stop，没有 error
+     */
+    @Test
+    fun `同一端口主机地址变化后重新解析并送达`() {
+        val first = ByteArray(11) { (it + 3).toByte() }
+        val second = ByteArray(29) { (it * 5).toByte() }
+        val receiverA = DatagramSocket(null).also {
+            it.reuseAddress = true
+            it.bind(InetSocketAddress("127.0.0.1", 0))
+            it.soTimeout = 5_000
+        }
+        val port = receiverA.localPort
+        val receiverB = DatagramSocket(null).also {
+            it.reuseAddress = true
+            it.bind(InetSocketAddress("127.0.0.2", port))
+            it.soTimeout = 5_000
+        }
+        receiverA.use {
+            receiverB.use {
+                val session = ScriptedSession()
+                session.onStart = { listOf(SessionAction.BindUdp(1, SessionChannel.KEEPALIVE, "127.0.0.1", 0)) }
+                session.onListen = { _, _ ->
+                    listOf(
+                        SessionAction.SendDatagramTo(1, "127.0.0.1", port, first),
+                        SessionAction.SendDatagramTo(1, "127.0.0.2", port, second),
+                    )
+                }
+                val runner = runner(session)
+
+                val packetA = DatagramPacket(ByteArray(4096), 4096)
+                receiverA.receive(packetA)
+                assertEquals(first.size, packetA.length, "发往 127.0.0.1 的数据报长度")
+                assertContentEquals(first, packetA.data.copyOf(packetA.length), "发往 127.0.0.1 的数据报内容")
+                val packetB = DatagramPacket(ByteArray(4096), 4096)
+                receiverB.receive(packetB)
+                assertEquals(second.size, packetB.length, "发往 127.0.0.2 的数据报长度")
+                assertContentEquals(second, packetB.data.copyOf(packetB.length), "发往 127.0.0.2 的数据报内容")
+                receiverA.soTimeout = 200
+                receiverB.soTimeout = 200
+                assertFailsWith<SocketTimeoutException>("127.0.0.1 不应收到多余数据报") {
+                    receiveDatagram(receiverA)
+                }
+                assertFailsWith<SocketTimeoutException>("127.0.0.2 不应收到多余数据报") {
+                    receiveDatagram(receiverB)
+                }
+                runner.close()
+                assertTrue(runner.isTerminated)
+                assertEquals(listOf("start", "listening 1", "stop"), session.calls)
+            }
+        }
+    }
+
+    /**
+     * 用例描述：经 connect 的 UDP socket 连续发送多个不同长度数据报，验证复用的 sendPacket 长度更新正确
+     * 预制条件：本机回环上有接收端 socket；会话 OpenUdp 连接该接收端
+     * 输入参数：3 个长度依次为 1、23、1200 字节且内容各不相同的数据报
+     * 预期结果：接收端按顺序收到全部 3 个数据报，长度与内容精确匹配
+     *
+     * Given：
+     *  1. 接收端 DatagramSocket 绑在 127.0.0.1 的临时端口上
+     *  2. 会话启动时 OpenUdp 到接收端，随后连续发出 3 个 SendDatagram
+     * When：
+     *  执行：SocketRunner 协议线程执行 3 个 SendDatagram（复用同一个 DatagramPacket）
+     * Then：
+     *  1. 接收端收到 3 个数据报，每个 length 与期望长度一致
+     *  2. 每个数据报的字节内容与期望精确相等
+     *  3. 会话调用序列只有 start、stop，没有 error
+     */
+    @Test
+    fun `连接型UDP连续发送多个不同长度数据报长度更新正确`() {
+        DatagramSocket(InetSocketAddress("127.0.0.1", 0)).use { phone ->
+            phone.soTimeout = 5_000
+            val payloads = listOf(
+                ByteArray(1) { 0x33 },
+                ByteArray(23) { (it * 3).toByte() },
+                ByteArray(1200) { (it % 251).toByte() },
+            )
+            val session = ScriptedSession()
+            session.onStart = {
+                listOf(SessionAction.OpenUdp(1, SessionChannel.KEEPALIVE, "127.0.0.1", "127.0.0.1", phone.localPort)) +
+                    payloads.map { SessionAction.SendDatagram(1, it) }
+            }
+            val runner = runner(session)
+
+            for ((index, expected) in payloads.withIndex()) {
+                val packet = DatagramPacket(ByteArray(4096), 4096)
+                phone.receive(packet)
+                assertEquals(expected.size, packet.length, "第 ${index + 1} 个数据报长度")
+                assertContentEquals(expected, packet.data.copyOf(packet.length), "第 ${index + 1} 个数据报内容")
+            }
+            runner.close()
+            assertTrue(runner.isTerminated)
+            assertEquals(listOf("start", "stop"), session.calls)
+        }
+    }
+
+    /**
+     * 用例描述：不 connect 的 UDP socket 发送超限数据报被系统拒绝时，通过 onIoError 报告错误，之后仍能正常发送
+     * 预制条件：本机回环有接收端；会话绑定 UDP socket，先发一个超过 UDP 最大载荷（65507 字节）的数据报
+     * 输入参数：第一个数据报 70000 字节（触发 IOException），onError 回调里返回一个 17 字节的正常数据报
+     * 预期结果：onIoError 收到以"发 UDP 数据报（127.0.0.1:端口）失败"开头的错误信息；随后正常数据报被接收端精确收到
+     *
+     * Given：
+     *  1. 接收端 DatagramSocket 绑在 127.0.0.1 的临时端口上
+     *  2. 会话 BindUdp 后在 onListening 回调里先发 70000 字节数据报
+     * When：
+     *  执行：SocketRunner 协议线程执行超长 SendDatagramTo，失败后在 onError 回调里再发一个正常 SendDatagramTo
+     * Then：
+     *  1. 错误消息以"发 UDP 数据报（127.0.0.1:端口）失败"开头
+     *  2. 接收端收到 17 字节正常数据报，内容精确匹配
+     *  3. 会话调用序列为 start、listening 1、error 1、stop
+     */
+    @Test
+    fun `超长数据报发送失败时报告错误且后续仍可发送`() {
+        DatagramSocket(InetSocketAddress("127.0.0.1", 0)).use { phone ->
+            phone.soTimeout = 5_000
+            val normal = ByteArray(17) { (it + 1).toByte() }
+            val errors: MutableList<String> = Collections.synchronizedList(ArrayList())
+            val session = ScriptedSession()
+            session.onStart = { listOf(SessionAction.BindUdp(1, SessionChannel.KEEPALIVE, "127.0.0.1", 0)) }
+            session.onListen = { _, _ ->
+                listOf(SessionAction.SendDatagramTo(1, "127.0.0.1", phone.localPort, ByteArray(70_000)))
+            }
+            session.onError = { _, message ->
+                errors += message
+                listOf(SessionAction.SendDatagramTo(1, "127.0.0.1", phone.localPort, normal))
+            }
+            val runner = runner(session)
+
+            assertContentEquals(normal, receiveDatagram(phone), "失败后发送的正常数据报")
+            runner.close()
+            assertTrue(runner.isTerminated)
+            assertTrue(
+                errors.single().startsWith("发 UDP 数据报（127.0.0.1:${phone.localPort}）失败"),
+                errors.toString(),
+            )
+            assertEquals(listOf("start", "listening 1", "error 1", "stop"), session.calls)
+        }
+    }
+
+    /**
+     * 用例描述：经 connect 的 UDP socket 发送超限数据报失败时，通过 onIoError 报告错误，之后仍能正常发送
+     * 预制条件：本机回环有接收端；会话 OpenUdp 连接接收端，先发一个 70000 字节数据报
+     * 输入参数：第一个数据报 70000 字节（触发 IOException），onError 回调里返回一个 13 字节的正常数据报
+     * 预期结果：onIoError 收到"发 UDP 数据报失败"开头的错误信息；随后正常数据报被接收端精确收到
+     *
+     * Given：
+     *  1. 接收端 DatagramSocket 绑在 127.0.0.1 的临时端口上
+     *  2. 会话 OpenUdp 连接接收端，并在启动动作里先发 70000 字节数据报
+     * When：
+     *  执行：SocketRunner 协议线程执行超长 SendDatagram，失败后在 onError 回调里再发一个正常 SendDatagram
+     * Then：
+     *  1. 错误消息以"发 UDP 数据报失败"开头
+     *  2. 接收端收到 13 字节正常数据报，内容精确匹配
+     *  3. 会话调用序列为 start、error 1、stop
+     */
+    @Test
+    fun `连接型UDP发送超长数据报失败时报告错误`() {
+        DatagramSocket(InetSocketAddress("127.0.0.1", 0)).use { phone ->
+            phone.soTimeout = 5_000
+            val normal = ByteArray(13) { (it + 2).toByte() }
+            val errors: MutableList<String> = Collections.synchronizedList(ArrayList())
+            val session = ScriptedSession()
+            session.onStart = {
+                listOf(
+                    SessionAction.OpenUdp(1, SessionChannel.KEEPALIVE, "127.0.0.1", "127.0.0.1", phone.localPort),
+                    SessionAction.SendDatagram(1, ByteArray(70_000)),
+                )
+            }
+            session.onError = { _, message ->
+                errors += message
+                listOf(SessionAction.SendDatagram(1, normal))
+            }
+            val runner = runner(session)
+
+            assertContentEquals(normal, receiveDatagram(phone), "失败后发送的正常数据报")
+            runner.close()
+            assertTrue(runner.isTerminated)
+            assertTrue(errors.single().startsWith("发 UDP 数据报失败"), errors.toString())
+            assertEquals(listOf("start", "error 1", "stop"), session.calls)
+        }
+    }
+
+    /**
+     * 用例描述：绑定 UDP socket 时端口已被占用，通过 onIoError 报告绑定失败信息
+     * 预制条件：本机回环上有一个已绑定且不允许复用的 UDP socket 占住端口
+     * 输入参数：BindUdp 请求绑定 127.0.0.1:已被占用的端口
+     * 预期结果：onIoError 收到以"绑 UDP（127.0.0.1:端口）失败"开头的错误信息，会话按 error 回调结束
+     *
+     * Given：
+     *  1. 占位 DatagramSocket 关闭地址复用后绑在 127.0.0.1 的临时端口上
+     *  2. 会话启动时执行 BindUdp 请求同一地址和端口
+     * When：
+     *  执行：SocketRunner 协议线程执行 BindUdp
+     * Then：
+     *  1. 错误消息以"绑 UDP（127.0.0.1:端口）失败"开头
+     *  2. 会话调用序列为 start、error 1
+     */
+    @Test
+    fun `UDP绑定失败时通过onIoError报告`() {
+        DatagramSocket(InetSocketAddress("127.0.0.1", 0)).use { taken ->
+            taken.reuseAddress = false
+            val errors: MutableList<String> = Collections.synchronizedList(ArrayList())
+            val session = ScriptedSession()
+            session.onStart = { listOf(SessionAction.BindUdp(1, SessionChannel.KEEPALIVE, "127.0.0.1", taken.localPort)) }
+            session.onError = { _, message ->
+                errors += message
+                session.end()
+            }
+            val runner = runner(session)
+
+            assertTrue(runner.awaitTermination(5_000))
+            assertTrue(errors.single().startsWith("绑 UDP（127.0.0.1:${taken.localPort}）失败"), errors.toString())
+            assertEquals(listOf("start", "error 1"), session.calls)
+        }
+    }
+
+    /**
+     * 用例描述：不 connect 的 UDP socket 发送端口越界数据报时，通过 onIoError 精确上报而不是让异常逃到协议线程，之后合法目标仍能正常收发
+     * 预制条件：本机回环有接收端 socket；会话绑定一个 UDP socket
+     * 输入参数：先发 port=70000，再发 port=-1，最后发合法端口
+     * 预期结果：前两次分别通过 onIoError 精确报告"发 UDP 数据报（127.0.0.1:端口）失败：IllegalArgumentException：port out of range:端口"，
+     *          协议线程不崩溃，最后一次发送的数据报被接收端精确收到
+     *
+     * Given：
+     *  1. 接收端 DatagramSocket 绑在 127.0.0.1 的临时端口上
+     *  2. 会话 BindUdp 后在 onListening 回调里发 port=70000；onError 回调里发 port=-1；再次 onError 回调里发合法目标
+     * When：
+     *  执行：SocketRunner 协议线程执行 3 个 SendDatagramTo（前两个端口越界，最后一个合法）
+     * Then：
+     *  1. 两次 onIoError 消息与精确期望逐字相等
+     *  2. 协议线程未因为异常失败（runner.failure 为 null）
+     *  3. 接收端收到合法端口发来的 19 字节数据报，内容精确匹配
+     *  4. 会话调用序列为 start、listening 1、error 1、error 1、stop
+     */
+    @Test
+    fun `目标端口越界时上报错误且后续合法发送仍正常`() {
+        DatagramSocket(InetSocketAddress("127.0.0.1", 0)).use { phone ->
+            phone.soTimeout = 5_000
+            val normal = ByteArray(19) { (it + 4).toByte() }
+            val errors: MutableList<String> = Collections.synchronizedList(ArrayList())
+            val session = ScriptedSession()
+            session.onStart = { listOf(SessionAction.BindUdp(1, SessionChannel.KEEPALIVE, "127.0.0.1", 0)) }
+            session.onListen = { _, _ ->
+                listOf(SessionAction.SendDatagramTo(1, "127.0.0.1", 70_000, "bad-high".bytes()))
+            }
+            session.onError = { _, message ->
+                errors += message
+                if (errors.size == 1) {
+                    listOf(SessionAction.SendDatagramTo(1, "127.0.0.1", -1, "bad-low".bytes()))
+                } else {
+                    listOf(SessionAction.SendDatagramTo(1, "127.0.0.1", phone.localPort, normal))
+                }
+            }
+            val runner = runner(session)
+
+            assertContentEquals(normal, receiveDatagram(phone), "端口越界失败后发往合法目标的数据报")
+            runner.close()
+            assertTrue(runner.isTerminated)
+            assertEquals(
+                listOf(
+                    "发 UDP 数据报（127.0.0.1:70000）失败：IllegalArgumentException：port out of range:70000",
+                    "发 UDP 数据报（127.0.0.1:-1）失败：IllegalArgumentException：port out of range:-1",
+                ),
+                errors.toList(),
+            )
+            assertNull(runner.failure, "协议线程不应因端口越界异常崩溃")
+            assertEquals(listOf("start", "listening 1", "error 1", "error 1", "stop"), session.calls)
         }
     }
 
