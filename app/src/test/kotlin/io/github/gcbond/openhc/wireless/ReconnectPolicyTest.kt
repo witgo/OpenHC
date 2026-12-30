@@ -156,20 +156,38 @@ class ReconnectPolicyTest {
     }
 
     @Test
-    fun wirelessBlocksWiredUnlessStillWaitingForThePhone() {
+    fun wirelessBlocksWiredWhileAnAttemptIsActive() {
         val qr = "x"
-        fun run(vararg signals: WirelessSignal) = signals.fold(WirelessUiState()) { s, sig -> WirelessReducer.reduce(s, sig) }
+        fun run(vararg signals: WirelessSignal, from: WirelessUiState = WirelessUiState()) =
+            signals.fold(from) { s, sig -> WirelessReducer.reduce(s, sig) }
 
         assertFalse(ReconnectPolicy.blocksWired(WirelessUiState()), "空闲不挡")
-        val waiting = run(WirelessSignal.AttemptStarted(1, autoReconnect = true), WirelessSignal.Wireless(WirelessEvent.PairingReady(qr, "135790")))
-        assertTrue(waiting.waitingForReconnect)
-        assertFalse(ReconnectPolicy.blocksWired(waiting))
-        val connected = WirelessReducer.reduce(waiting, WirelessSignal.Wireless(WirelessEvent.PhoneBluetoothConnected("02:00:00:00:00:01")))
+        val started = run(WirelessSignal.AttemptStarted(1))
+        assertTrue(started.active)
+        assertTrue(ReconnectPolicy.blocksWired(started), "开始后准备阶段就挡")
+
+        // 旧的「自动等待回连」状态已移除：扫码等待期间也挡（不再让给有线）。
+        val scanning = run(WirelessSignal.Wireless(WirelessEvent.PairingReady(qr, "135790")), from = started)
+        assertEquals(WirelessPhase.WAITING_FOR_SCAN, scanning.phase)
+        assertTrue(ReconnectPolicy.blocksWired(scanning), "扫码等待期间也挡")
+
+        val connected = run(WirelessSignal.Wireless(WirelessEvent.PhoneBluetoothConnected("02:00:00:00:00:01")), from = scanning)
+        assertTrue(connected.phoneConnected)
         assertTrue(ReconnectPolicy.blocksWired(connected))
-        // 车机主动回连（不是在等手机）：在拨就挡（点开始、开机等插线不能打断它）。
-        assertTrue(ReconnectPolicy.blocksWired(run(WirelessSignal.AttemptStarted(2))))
-        // 用户点开始的扫码连接照旧挡。
-        assertTrue(ReconnectPolicy.blocksWired(run(WirelessSignal.AttemptStarted(3), WirelessSignal.Wireless(WirelessEvent.PairingReady(qr, "135790")))))
+
+        // 收尾中仍占着无线；收尾完才不挡。
+        val stopping = run(WirelessSignal.StopRequested, from = connected)
+        assertTrue(stopping.active)
+        assertTrue(ReconnectPolicy.blocksWired(stopping), "收尾中仍占着无线")
+        val finished = run(WirelessSignal.AttemptFinished(WirelessEndCause.UserStop), from = stopping)
+        assertFalse(finished.active)
+        assertFalse(ReconnectPolicy.blocksWired(finished), "收尾完就不挡")
+
+        // 直接构造带 addressMismatch/direct 的 AttemptStarted 仍可用，且不含旧 autoReconnect 字段。
+        val mismatch = run(WirelessSignal.AttemptStarted(2, addressMismatch = true, direct = true))
+        assertTrue(mismatch.addressMismatch)
+        assertTrue(mismatch.direct)
+        assertTrue(ReconnectPolicy.blocksWired(mismatch))
     }
 
     @Test

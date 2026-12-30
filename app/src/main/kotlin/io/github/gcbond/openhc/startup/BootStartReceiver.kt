@@ -13,6 +13,7 @@ import android.os.SystemClock
 import io.github.gcbond.openhc.MainActivity
 import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.platform.log.Log
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 开机广播接收器（清单里默认停用，设置「开机自动打开 OpenHC」打开时才启用）。冷启动和熄火后再点火都走这里。
@@ -23,15 +24,33 @@ import io.github.gcbond.openhc.platform.log.Log
 class BootStartReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (!BootStartPolicy.isBootBroadcast(intent.action)) return
-        val app = context.applicationContext
-        // 熄火不一定结束进程：点火时也补一次「暂停车机 WiFi 扫描」的恢复、自动打开的车机热点的关闭。
-        (app as? OpenHcApp)?.scanPause?.recover("开机或点火")
-        (app as? OpenHcApp)?.carHotspotAuto?.recover("开机或点火")
-        if (app is OpenHcApp && BootStart.isSilent(app)) {
-            SilentBootWatch(app, goAsync()).start()
-        } else {
-            BootLaunchWatch(app, goAsync()).start()
+        // 系统重复发开机广播时只跑一个看门狗，避免多次打开界面、多次启动后台等待。
+        if (!active.compareAndSet(false, true)) {
+            Log.w(BootStart.TAG, "上一次开机看门狗还没结束，忽略重复的开机广播")
+            return
         }
+        val app = context.applicationContext
+        try {
+            // 熄火不一定结束进程：点火时也补一次「暂停车机 WiFi 扫描」的恢复、自动打开的车机热点的关闭。
+            (app as? OpenHcApp)?.scanPause?.recover("开机或点火")
+            (app as? OpenHcApp)?.carHotspotAuto?.recover("开机或点火")
+            if (app is OpenHcApp && BootStart.isSilent(app)) {
+                SilentBootWatch(app, goAsync(), ::onWatchFinished).start()
+            } else {
+                BootLaunchWatch(app, goAsync(), ::onWatchFinished).start()
+            }
+        } catch (e: RuntimeException) {
+            active.set(false)
+            Log.e(BootStart.TAG, "处理开机广播失败", e)
+        }
+    }
+
+    private fun onWatchFinished() {
+        active.set(false)
+    }
+
+    private companion object {
+        val active = AtomicBoolean(false)
     }
 }
 
@@ -45,6 +64,7 @@ class BootStartReceiver : BroadcastReceiver() {
 internal class BootLaunchWatch(
     private val app: Context,
     private val pending: BroadcastReceiver.PendingResult?,
+    private val onFinished: () -> Unit = {},
 ) : Application.ActivityLifecycleCallbacks {
 
     private val handler = Handler(Looper.getMainLooper())
@@ -100,6 +120,7 @@ internal class BootLaunchWatch(
         record(outcome)
         Log.i(BootStart.TAG, "开机打开界面的结果：$outcome")
         releaseBroadcast()
+        notifyFinished()
     }
 
     private fun releaseBroadcast() {
@@ -107,6 +128,14 @@ internal class BootLaunchWatch(
         released = true
         pending?.finish()
     }
+
+    private fun notifyFinished() {
+        if (notified) return
+        notified = true
+        onFinished()
+    }
+
+    private var notified = false
 
     private fun record(outcome: BootOutcome) {
         try {

@@ -17,7 +17,7 @@ import io.github.gcbond.openhc.platform.media.AudioTuning
  *
  * 编码默认 PCM（延迟比 AAC 低），配合按手机的兜底：某台手机在 PCM 下不出声，就记下来、下次连接对它改声明 AAC
  * （见 [PcmFallbackBook]），设置页能看到并恢复。用户自己选了 AAC 就一律 AAC。传输方式、多声道分流、低延迟输出
- * 是给真机实验用的调试开关，平时保持默认。
+ * 是给真机试验用的调试开关，平时保持默认。
  */
 class AudioPreferences(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)

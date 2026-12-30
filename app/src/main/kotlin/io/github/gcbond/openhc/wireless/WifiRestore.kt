@@ -8,6 +8,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import androidx.core.content.ContextCompat
+import io.github.gcbond.openhc.core.common.diag.LogLimiter
 import io.github.gcbond.openhc.platform.wifi.LocalHotspotOwner
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -100,22 +101,35 @@ internal class WifiRestorer(
     // 以下只在调度线程上访问。
     private val checks = ArrayList<Runnable>()
     private var receiverRegistered = false
+    private var connectionId = 0
+    private val logLimiter = LogLimiter(LOG_THROTTLE_MILLIS)
+
+    private fun connectionLog(message: String) {
+        val suppressed = logLimiter.allow("wifi-restore") ?: return
+        val prefix = if (connectionId > 0) "第 $connectionId 次无线连接 " else ""
+        val note = if (suppressed > 0) "（此前同类日志省略 $suppressed 条）" else ""
+        log("$prefix$message$note")
+    }
 
     private val wifiState = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val state = intent?.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
             if (state == WifiManager.WIFI_STATE_ENABLED || state == WifiManager.WIFI_STATE_ENABLING) {
                 handler.post {
-                    if (mutableNeedsUser.value) log("恢复车机 WiFi：WiFi 已经打开，收起提示")
+                    if (mutableNeedsUser.value) connectionLog("恢复车机 WiFi：WiFi 已经打开，收起提示")
                     hideCard()
                 }
             }
         }
     }
 
-    /** 一次无线连接结束了（热点已经关掉或正在关）。[userStopped]：用户点了停止。在调度线程上调用。 */
-    fun onConnectionOver(userStopped: Boolean) {
+    /**
+     * 一次无线连接结束了（热点已经关掉或正在关）。[userStopped]：用户点了停止；[id]：这次连接编号（日志用）。
+     * 在调度线程上调用。
+     */
+    fun onConnectionOver(userStopped: Boolean, id: Int = 0) {
         cancelChecks()
+        connectionId = id
         // 本进程没开过热点就什么都不用做（也不必为此起热点那边的线程）。
         val hotspots = LocalHotspotOwner.existing() ?: return
         if (!hotspots.stationWasOnBeforeHotspot) return
@@ -129,13 +143,13 @@ internal class WifiRestorer(
             checks += check
             handler.postDelayed(check, delay)
         }
-        log("恢复车机 WiFi：连接结束（${if (userStopped) "用户停止" else "连接自己结束"}），${delays.joinToString("/") { "${it / 1000}" }} 秒后复查车机 WiFi")
+        connectionLog("恢复车机 WiFi：连接结束（${if (userStopped) "用户停止" else "连接自己结束"}），${delays.joinToString("/") { "${it / 1000}" }} 秒后复查车机 WiFi")
     }
 
     /** 又要开热点了：之前排的复查和提示都作废（WiFi 马上又会被热点顶掉）。任意线程。 */
     fun onHotspotRequested() {
         handler.post {
-            if (checks.isNotEmpty()) log("恢复车机 WiFi：又要开热点了，取消复查")
+            if (checks.isNotEmpty()) connectionLog("恢复车机 WiFi：又要开热点了，取消复查")
             cancelChecks()
             hideCard()
         }
@@ -170,16 +184,16 @@ internal class WifiRestorer(
         }
         when (decision.action) {
             WifiRestoreAction.NONE -> {
-                log("恢复车机 WiFi：不用处理（WiFi ${if (wifiOn) "开着" else "关着"}，热点${if (hotspots.busy) "又在用" else "没在用"}）")
+                connectionLog("恢复车机 WiFi：不用处理（WiFi ${if (wifiOn) "开着" else "关着"}，热点${if (hotspots.busy) "又在用" else "没在用"}）")
             }
             WifiRestoreAction.CHECK_LATER -> Unit
             WifiRestoreAction.ENABLE_WIFI -> {
                 val ok = enableWifi()
-                log("恢复车机 WiFi：车机 WiFi 还关着，请求打开 = $ok")
+                connectionLog("恢复车机 WiFi：车机 WiFi 还关着，请求打开 = $ok")
                 if (!ok && lastCheck) showCard()
             }
             WifiRestoreAction.ASK_USER -> {
-                log("恢复车机 WiFi：车机 WiFi 没有自己回来，这个系统版本应用打不开 WiFi，提示车主去系统里打开")
+                connectionLog("恢复车机 WiFi：车机 WiFi 没有自己回来，这个系统版本应用打不开 WiFi，提示车主去系统里打开")
                 showCard()
             }
         }
@@ -194,7 +208,7 @@ internal class WifiRestorer(
             )
             receiverRegistered = true
         } catch (e: RuntimeException) {
-            log("恢复车机 WiFi：注册不了 WiFi 开关的广播（${e.message}），提示要车主自己收起")
+            connectionLog("恢复车机 WiFi：注册不了 WiFi 开关的广播（${e.message}），提示要车主自己收起")
         }
     }
 
@@ -229,5 +243,10 @@ internal class WifiRestorer(
         wifiManager()?.setWifiEnabled(true) == true
     } catch (e: RuntimeException) {
         false
+    }
+
+    private companion object {
+        /** 恢复车机 WiFi 的日志最小间隔：连续多次连接时不重复刷屏，放行时附上省略条数。 */
+        const val LOG_THROTTLE_MILLIS = 2_000L
     }
 }

@@ -36,6 +36,8 @@ data class AudioSettingsSnapshot(
 
 data class SettingsSnapshot(
     val loaded: Boolean = false,
+    /** 后台加载设置失败时的原因（不含密钥内容）；成功加载时为 null。 */
+    val loadError: String? = null,
     val wireless: WirelessSettingsSnapshot = WirelessSettingsSnapshot(),
     val audio: AudioSettingsSnapshot = AudioSettingsSnapshot(),
 ) {
@@ -86,7 +88,9 @@ class SettingsRepository(context: Context) {
                     task()
                 } catch (e: RuntimeException) {
                     Log.w(TAG, "后台加载设置出错：${e.javaClass.simpleName}：${e.message}")
-                    mutableState.update { it.copy(loaded = true) }
+                    mutableState.update {
+                        it.copy(loaded = true, loadError = e.javaClass.simpleName + (e.message?.let { m -> "：$m" } ?: ""))
+                    }
                 }
             }
         } catch (e: RuntimeException) {

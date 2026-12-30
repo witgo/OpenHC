@@ -152,8 +152,9 @@ internal object BootStart {
 
     fun lastRecord(context: Context): BootRecord? = BootRecord.decode(prefs(context).getString(KEY_LAST_BOOT, null))
 
+    /** 同步落盘：PENDING 记录是先记一笔防进程被系统收掉，异步 apply 可能在进程退出时还没写进去。 */
     fun saveRecord(context: Context, record: BootRecord) {
-        prefs(context).edit { putString(KEY_LAST_BOOT, record.encode()) }
+        prefs(context).edit(commit = true) { putString(KEY_LAST_BOOT, record.encode()) }
     }
 
     /** 本次安装或更新的时间（墙上时间，毫秒，安装那一刻记下的，之后不变）；读不到返回 0。 */

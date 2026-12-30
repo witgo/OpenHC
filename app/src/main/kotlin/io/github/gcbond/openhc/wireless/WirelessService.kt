@@ -53,11 +53,7 @@ class WirelessService : ControllerService() {
             WirelessPhase.STOPPING ->
                 NotificationContent(R.string.wireless_notification_waiting, R.string.notification_stopping_text)
             WirelessPhase.IDLE, WirelessPhase.PREPARING, WirelessPhase.WAITING_FOR_SCAN ->
-                if (state.autoReconnect) {
-                    NotificationContent(R.string.wireless_notification_waiting, R.string.wireless_auto_notification_text)
-                } else {
-                    NotificationContent(R.string.wireless_notification_waiting, R.string.wireless_notification_scan_text)
-                }
+                NotificationContent(R.string.wireless_notification_waiting, R.string.wireless_notification_scan_text)
         }
     }
 }

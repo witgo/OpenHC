@@ -26,6 +26,7 @@ import io.github.gcbond.openhc.core.session.SocketRunner
 import io.github.gcbond.openhc.core.session.VideoParameters
 import io.github.gcbond.openhc.input.MediaKeys
 import io.github.gcbond.openhc.R
+import io.github.gcbond.openhc.WiredRuntimeConfig
 import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.VideoDecoder
 import io.github.gcbond.openhc.platform.net.VpnConsent
@@ -80,7 +81,10 @@ import kotlin.concurrent.thread
  * 线程：除 [sendInput]（主线程，直接投到协议线程）外，调度都在自己的 [HandlerThread] 上串行执行；
  * 公开方法可以在任意线程调用。
  */
-class ConnectionController(context: Context) {
+class ConnectionController(
+    context: Context,
+    private val tuning: WiredRuntimeConfig = WiredRuntimeConfig(),
+) {
 
     /** 前台服务监听：要不要留在前台、通知内容要不要更新。在主线程上回调。 */
     fun interface HostListener {
@@ -135,11 +139,11 @@ class ConnectionController(context: Context) {
      * 用户在手机插着时点了「停止」：这次插入不再自动开始（手机重新枚举、界面回到前台都不行，
      * 见 [startIfPlugged]、[onUsbAttached]），直到手机连续拔下够久或用户点开始。只在 [handler] 线程上读写。
      */
-    private val stoppedHold = StopHold(REPLUG_ABSENT_MS)
+    private val stoppedHold = StopHold(tuning.replugAbsentMs)
     private var stopWatchRunning = false
     private var attempt: Attempt? = null
     private var attemptCounter = 0
-    private val gate = ReplugGate(REPLUG_ABSENT_MS)
+    private val gate = ReplugGate(tuning.replugAbsentMs)
     private var gatePolling = false
 
     /** 发触摸用，主线程读。 */
@@ -389,7 +393,7 @@ class ConnectionController(context: Context) {
             ReceiverConfig(
                 identity = identity,
                 bluetoothAddress = bluetooth.address,
-                localIp = CAR_IP,
+                localIp = tuning.carIp,
                 controlPort = port,
                 display = display.withClarity(clarity),
                 authEnvelopeVersion = identity.authEnvelopeVersion,
@@ -581,7 +585,7 @@ class ConnectionController(context: Context) {
         if (current.tearingDown || current.wired != null) return
         val carInfo = try {
             // 端口取监听实际开在的端口；蓝牙地址必须和会话配置里的是同一个，几处的 deviceId 才同源。
-            NearbySession.carInfo(current.identity.host, current.config.bluetoothAddress, CAR_IP, port)
+            NearbySession.carInfo(current.identity.host, current.config.bluetoothAddress, tuning.carIp, port)
         } catch (e: IllegalArgumentException) {
             current.causes.onFailure("生成 carInfo 失败：${e.message}")
             teardown(current)
@@ -589,9 +593,9 @@ class ConnectionController(context: Context) {
         }
         val wiredConfig = WiredSessionConfig(
             carInfo = carInfo,
-            carAddress = CAR_ADDRESS,
+            carAddress = carAddress(),
             timeouts = WiredTimeouts(permissionGraceMs = current.permissionGraceMs),
-            vpnSessionName = VPN_SESSION_NAME,
+            vpnSessionName = tuning.vpnSessionName,
             vpnConfigureIntent = AppIntents.openApp(app),
         )
         val wired = WiredSession(app, wiredConfig, object : WiredSession.Callback {
@@ -625,7 +629,7 @@ class ConnectionController(context: Context) {
 
     /**
      * 等手机切成 USB 网卡时，平台层对拔线只记一笔、对重插回来的普通状态手机也不理，要等满切换上限（90 秒）才结束。
-     * 界面这时让用户「拔线等 5 秒再插」，所以这里自己看：手机连续不在 [REPLUG_ABSENT_MS] 就结束这次连接，
+     * 界面这时让用户「拔线等 5 秒再插」，所以这里自己看：手机连续不在 [tuning.replugAbsentMs] 就结束这次连接，
      * 这段离开算作已经满足拔线重插，马上开始下一次等插线。正常切换只断开一两秒，等用户在手机上点「连接」时手机一直在。
      */
     private fun watchUnplugWhileSwitching(current: Attempt) {
@@ -641,16 +645,16 @@ class ConnectionController(context: Context) {
                     }
                     val now = SystemClock.elapsedRealtime()
                     current.switchAbsence.update(phonePresent(), now)
-                    if (current.switchAbsence.awayFor(now) >= REPLUG_ABSENT_MS) {
+                    if (current.switchAbsence.awayFor(now) >= tuning.replugAbsentMs) {
                         current.switchWatchRunning = false
-                        Log.i(TAG, "等手机切换时手机已拔下 ${REPLUG_ABSENT_MS / 1000} 秒以上：结束这次连接，重新等插线")
+                        Log.i(TAG, "等手机切换时手机已拔下 ${tuning.replugAbsentMs / 1000} 秒以上：结束这次连接，重新等插线")
                         current.replugSatisfied = true
                         current.causes.onWiredEnded(WiredEndReason.PHONE_UNPLUGGED, null)
                         apply(ConnectionSignal.StopRequested)
                         teardown(current)
                         return
                     }
-                    postDelayed(GATE_POLL_MS, this)
+                    postDelayed(tuning.gatePollMs, this)
                 } catch (e: Exception) {
                     current.switchWatchRunning = false
                     Log.e(TAG, "等手机切换的监视任务出错", e)
@@ -663,7 +667,7 @@ class ConnectionController(context: Context) {
     private fun watchTermination(current: Attempt) {
         thread(name = "OpenHC-SessionWatch-${current.id}", isDaemon = true) {
             try {
-                while (!current.runner.awaitTermination(WATCH_SLICE_MS)) {
+                while (!current.runner.awaitTermination(tuning.watchSliceMs)) {
                     // 一直等到执行器结束。
                 }
             } catch (e: InterruptedException) {
@@ -708,10 +712,10 @@ class ConnectionController(context: Context) {
         // 3. 有线链路：稍等一下，让 TEARDOWN 和关连接的包经 TUN、USB 发到手机，再停。
         val wired = current.wired
         if (wired != null && !current.wiredEnded) {
-            postDelayed(LINK_DRAIN_MS) { if (!current.wiredEnded) wired.stop() }
-            postDelayed(WIRED_STOP_TIMEOUT_MS) {
+            postDelayed(tuning.linkDrainMs) { if (!current.wiredEnded) wired.stop() }
+            postDelayed(tuning.stopTimeoutMs) {
                 if (!current.finished && !current.wiredEnded) {
-                    Log.w(TAG, "有线会话 ${WIRED_STOP_TIMEOUT_MS / 1000} 秒内没有结束，不再等（下次开始可能报「已有有线会话」）")
+                    Log.w(TAG, "有线会话 ${tuning.stopTimeoutMs / 1000} 秒内没有结束，不再等（下次开始可能报「已有有线会话」）")
                     current.wiredEnded = true
                     // 它的结束报告之后才到也没人收了：发 carInfo 时就当这次插入已经用掉，宁可多要一次拔线重插。
                     current.replugRequired = current.carInfoMaybeSent
@@ -740,7 +744,7 @@ class ConnectionController(context: Context) {
                 !current.replugRequired -> "没有发过 carInfo"
                 replugPending -> "这次插入已经用过，要拔线等 5 秒再插"
                 else -> "手机已经拔下够久，可以直接再插"
-            },
+            } + "；${current.runner.snapshot()}",
         )
         // 只有还想要连接时才上闸；用户停止/服务被结束等不再连接的场合不保留闸门和轮询。
         if (replugPending && keepConnecting) gate.arm(SystemClock.elapsedRealtime(), phonePresent())
@@ -789,13 +793,13 @@ class ConnectionController(context: Context) {
             gate.onPresence(present, now)
             if (gate.isOpen(now)) {
                 gate.disarm()
-                Log.i(TAG, "手机已拔下 ${REPLUG_ABSENT_MS / 1000} 秒以上，可以重新连接")
+                Log.i(TAG, "手机已拔下 ${tuning.replugAbsentMs / 1000} 秒以上，可以重新连接")
                 if (connectionWanted && attempt == null) beginAttempt()
                 return
             }
             if (connectionWanted && attempt == null) apply(ConnectionSignal.ReplugWaiting(unplugged = !present))
             gatePolling = true
-            postDelayed(GATE_POLL_MS, this)
+            postDelayed(tuning.gatePollMs, this)
         }
     }
 
@@ -818,11 +822,11 @@ class ConnectionController(context: Context) {
             if (!stoppedHold.isHolding) return
             val now = SystemClock.elapsedRealtime()
             if (stoppedHold.onPresence(phonePresent(), now)) {
-                Log.i(TAG, "停止后手机已拔下 ${REPLUG_ABSENT_MS / 1000} 秒以上：下次插线照常自动开始")
+                Log.i(TAG, "停止后手机已拔下 ${tuning.replugAbsentMs / 1000} 秒以上：下次插线照常自动开始")
                 return
             }
             stopWatchRunning = true
-            postDelayed(GATE_POLL_MS, this)
+            postDelayed(tuning.gatePollMs, this)
         }
     }
 
@@ -949,30 +953,14 @@ class ConnectionController(context: Context) {
         probe.localPort
     }
 
+    /** 车机在 USB 网卡上的地址（IPv4）。 */
+    private fun carAddress(): Inet4Address =
+        InetAddress.getByAddress(tuning.carIp.split('.').map { it.toInt().toByte() }.toByteArray()) as Inet4Address
+
     companion object {
         private const val TAG = "OpenHC-Connection"
         private const val TAG_SESSION = "OpenHC-Session"
-
-        /** 车机在 USB 网卡上的地址：carInfo 里这个字段定长 14 个字符，取 192.168.66.x 里正好 14 个字符的一个。 */
-        const val CAR_IP = "192.168.66.150"
-        private val CAR_ADDRESS =
-            InetAddress.getByAddress(CAR_IP.split('.').map { it.toInt().toByte() }.toByteArray()) as Inet4Address
-
-        private const val VPN_SESSION_NAME = "OpenHC"
         private const val TRUST_DIR = "trust"
-
-        /** 执行器收尾后再等这么久才停有线链路，让 TEARDOWN 等最后几个包经 USB 发出去。 */
-        private const val LINK_DRAIN_MS = 200L
-
-        /** 停有线会话后等它报结束的上限。 */
-        private const val WIRED_STOP_TIMEOUT_MS = 15_000L
-
-        /** 手机要连续拔下这么久，才自动开始下一次连接。 */
-        private const val REPLUG_ABSENT_MS = 5_000L
-        private const val GATE_POLL_MS = 500L
-        private const val WATCH_SLICE_MS = 60_000L
-
-
         private val PRESENT_MODES = setOf(PhoneUsbMode.NORMAL, PhoneUsbMode.USB_DEBUGGING, PhoneUsbMode.NCM)
     }
 }

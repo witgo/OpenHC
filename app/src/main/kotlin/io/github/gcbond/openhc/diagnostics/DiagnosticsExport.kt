@@ -9,6 +9,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import io.github.gcbond.openhc.BuildConfig
 import io.github.gcbond.openhc.IdentityLoader
+import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.connection.DeviceInfo
 import io.github.gcbond.openhc.connection.UsbAutoConnect
 import io.github.gcbond.openhc.settings.AppSettings
@@ -45,7 +46,7 @@ internal object DiagnosticsExport {
         val app = context.applicationContext ?: context
         LogRecorder.flush()
         val now = Date()
-        val name = DiagnosticsReport.fileName(SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now))
+        val name = DiagnosticsReport.fileName(SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(now))
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) saveToDownloads(app, name, now) else saveToAppFolder(app, name, now)
         } catch (e: IOException) {
@@ -71,9 +72,13 @@ internal object DiagnosticsExport {
             out.use { writeReport(app, it, now) }
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-        } catch (e: IOException) {
-            resolver.delete(uri, null, null)
+            if (resolver.update(uri, values, null, null) <= 0) throw IOException("导出完成但未能把文件标记为可用")
+        } catch (e: Exception) {
+            try {
+                resolver.delete(uri, null, null)
+            } catch (ignored: RuntimeException) {
+                // 删除 pending 记录失败也保留原始错误。
+            }
             throw e
         }
         return Result.Saved("下载/${DiagnosticsReport.FOLDER}/$name")
@@ -141,6 +146,8 @@ internal object DiagnosticsExport {
             "悬浮窗权限" to yesNo(BootStart.canDrawOverlays(app)),
             "无线缺的权限" to if (missing.isEmpty()) "无" else missing.joinToString("、") { it.substringAfterLast('.') },
             "日志写盘失败" to LogRecorder.writeFailures().let { if (it == 0L) "无" else "${it} 次" },
+            "日志丢弃行数" to LogRecorder.droppedLines().let { if (it == 0L) "无" else "$it 行" },
+            "设置加载错误" to ((app as? OpenHcApp)?.settings?.state?.value?.loadError ?: "无"),
         )
     }
 

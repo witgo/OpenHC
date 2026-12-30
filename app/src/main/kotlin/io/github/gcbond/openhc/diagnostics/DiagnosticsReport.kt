@@ -7,7 +7,7 @@ internal object DiagnosticsReport {
     /** 存到「下载」里的子文件夹名。 */
     const val FOLDER = "OpenHC"
 
-    /** [timestamp] 形如 `20261122-201530`。 */
+    /** [timestamp] 由导出方格式化（现行格式 `yyyyMMdd-HHmmss-SSS`，早期为 `yyyyMMdd-HHmmss`）。 */
     fun fileName(timestamp: String): String = "openhc-diagnostics-$timestamp.txt"
 
     /** 文件开头：一段说明，再一行一项的摘要（项目：值）。 */

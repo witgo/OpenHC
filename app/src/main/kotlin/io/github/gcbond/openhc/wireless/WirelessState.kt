@@ -61,6 +61,11 @@ sealed class WirelessEndCause {
         override fun toString() = "已停止"
     }
 
+    /** 设置里打开了「只用数据线连接」而主动停掉尚未连上的无线连接。 */
+    object SettingChanged : WirelessEndCause() {
+        override fun toString() = "设置已更改"
+    }
+
     /** 会话结束。[reason] 的 toString 不含密钥和设备标识。 */
     class Session(val reason: WirelessEndReason) : WirelessEndCause() {
         override fun toString() = "Session($reason)"
@@ -128,14 +133,10 @@ sealed class WirelessNotice {
 
 /** 状态归并的输入。 */
 sealed class WirelessSignal {
-    /**
-     * [addressMismatch]：用的是手填的蓝牙地址，和系统里读到的不同（见 [WirelessUiState.addressMismatch]）。
-     * [autoReconnect]：这次是自动进入的「等已配对的手机回连」，不是用户点的开始。
-     */
+    /** [addressMismatch]：用的是手填的蓝牙地址，和系统里读到的不同（见 [WirelessUiState.addressMismatch]）。 */
     data class AttemptStarted(
         val attempt: Int,
         val addressMismatch: Boolean = false,
-        val autoReconnect: Boolean = false,
         /** 这次手机加入的是车机建的 WiFi 直连组，不是热点（设置里「无线方式」选了直连）。 */
         val direct: Boolean = false,
     ) : WirelessSignal()
@@ -186,8 +187,6 @@ data class WirelessUiState(
      * 直接连车机蓝牙，不是车机真实地址时扫码后不会有反应，界面上提醒一句。
      */
     val addressMismatch: Boolean = false,
-    /** 这次连接是自动进入的「等已配对的手机回连」（同时也显示二维码，新手机照样能扫）。 */
-    val autoReconnect: Boolean = false,
     /** 这次连接里 BLE 广播的情况；没发广播为 null。 */
     val beacon: BeaconStatus? = null,
     /** 自动回连没在等的原因（只在空闲时显示）；null = 没有要说明的。 */
@@ -200,17 +199,11 @@ data class WirelessUiState(
     /** 回控已就绪且手机接受触摸。 */
     val inputReady: Boolean get() = projection.inputReady
 
-    /**
-     * 自动进入的等待、手机还没经蓝牙连上（含这时的收尾）：有线来了要让给有线，首页入口也不算「进行中」。
-     */
-    val waitingForReconnect: Boolean
-        get() = active && autoReconnect && !phoneConnected
-
     /** 不输出二维码和连接码。 */
     override fun toString(): String =
         "WirelessUiState(phase=$phase, step=$step, attempt=$attempt, active=$active, notice=$notice, " +
             "二维码=${if (qrCode != null) "有" else "无"}, 连接码=${if (pinCode != null) "有" else "无"}, 投屏=${projection.phase}, " +
-            "自动回连=$autoReconnect, 直连=$direct, 广播=$beacon, 不等的原因=$autoHold)"
+            "直连=$direct, 广播=$beacon, 不等的原因=$autoHold)"
 }
 
 /** 状态归并：纯函数。 */
@@ -228,10 +221,7 @@ object WirelessReducer {
             active = true,
             addressMismatch = signal.addressMismatch,
             projection = ConnectionReducer.reduce(ConnectionUiState(), ConnectionSignal.AttemptStarted(signal.attempt)),
-            autoReconnect = signal.autoReconnect,
             direct = signal.direct,
-            // 自动回到等待时留着上一次的结束原因，看得出刚才为什么断了。
-            notice = if (signal.autoReconnect) state.notice else null,
         )
 
         is WirelessSignal.Blocked -> WirelessUiState(notice = signal.notice, attempt = state.attempt, autoHold = state.autoHold)
@@ -340,6 +330,11 @@ class WirelessEndTracker {
     @Synchronized
     fun onUserStop() {
         if (first == null) first = WirelessEndCause.UserStop
+    }
+
+    @Synchronized
+    fun onSettingChanged() {
+        if (first == null) first = WirelessEndCause.SettingChanged
     }
 
     @Synchronized

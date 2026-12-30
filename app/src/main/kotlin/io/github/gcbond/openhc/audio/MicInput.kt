@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
+import io.github.gcbond.openhc.core.common.diag.LogLimiter
 import io.github.gcbond.openhc.core.dmsdp.audio.MicCodec
 import io.github.gcbond.openhc.core.dmsdp.audio.MicEvent
 import io.github.gcbond.openhc.core.dmsdp.audio.MicParameters
@@ -35,6 +36,7 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
     private val app: Context = context.applicationContext ?: context
     private val worker: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "OpenHC-Mic-$attemptId").apply {
+            isDaemon = true
             uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { t, e ->
                 Log.e("OpenHC-Mic", "后台线程 ${t.name} 意外退出", e)
             }
@@ -58,6 +60,7 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
     private val inFlight = AtomicInteger()
     private val sent = AtomicLong()
     private val dropped = AtomicLong()
+    private val eventLogLimiter = LogLimiter(EVENT_LOG_INTERVAL_MILLIS, 32)
 
     /** 会话建好之后交进投递函数（会话要先拿到本对象当回调，所以分两步）。 */
     fun attach(submit: (ByteArray, () -> Boolean) -> Unit) {
@@ -65,7 +68,11 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
     }
 
     override fun onMicEvent(event: MicEvent) {
-        Log.i(TAG, "[$attemptId] $event")
+        val suppressed = eventLogLimiter.allow(event.javaClass.simpleName)
+        if (suppressed != null) {
+            val note = if (suppressed > 0) "（此前同类麦克风事件省略 $suppressed 条）" else ""
+            Log.i(TAG, "[$attemptId] $event$note")
+        }
         when (event) {
             is MicEvent.Started -> {
                 val active = streams.begin()
@@ -186,6 +193,9 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
 
     private companion object {
         const val TAG = "OpenHC-Mic"
+
+        /** 同类麦克风事件日志的最小间隔：对端重复通知事件时不刷屏，放行时附上省略条数。 */
+        const val EVENT_LOG_INTERVAL_MILLIS = 1_000L
 
         /** 在途上限：25 块约 0.5 秒（PCM 20ms 一块）。 */
         const val MAX_IN_FLIGHT = 25

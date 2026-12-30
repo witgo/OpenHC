@@ -23,9 +23,8 @@ import io.github.gcbond.openhc.wireless.WirelessUiState
 internal fun wirelessPhaseTitle(state: WirelessUiState): String = stringResource(
     when (state.phase) {
         WirelessPhase.IDLE -> R.string.wireless_phase_idle
-        // 自动进入的等待：标题说清是在等配对过的手机（二维码也照样显示，新手机能扫）。
-        WirelessPhase.PREPARING -> if (state.autoReconnect) R.string.wireless_phase_auto else R.string.wireless_phase_preparing
-        WirelessPhase.WAITING_FOR_SCAN -> if (state.autoReconnect) R.string.wireless_phase_auto else R.string.wireless_phase_scan
+        WirelessPhase.PREPARING -> R.string.wireless_phase_preparing
+        WirelessPhase.WAITING_FOR_SCAN -> R.string.wireless_phase_scan
         WirelessPhase.CONNECTING -> R.string.wireless_phase_connecting
         WirelessPhase.PROJECTING -> R.string.wireless_phase_projecting
         WirelessPhase.STOPPING -> R.string.wireless_phase_stopping
@@ -38,8 +37,7 @@ internal fun wirelessHint(state: WirelessUiState): String {
     return when (state.phase) {
         WirelessPhase.IDLE -> stringResource(R.string.wireless_hint_idle)
         WirelessPhase.PREPARING -> stringResource(R.string.wireless_hint_preparing)
-        WirelessPhase.WAITING_FOR_SCAN ->
-            stringResource(if (state.autoReconnect) R.string.wireless_hint_auto else R.string.wireless_hint_scan)
+        WirelessPhase.WAITING_FOR_SCAN -> stringResource(R.string.wireless_hint_scan)
         WirelessPhase.CONNECTING -> stringResource(R.string.hint_connecting)
         // 投屏段与有线相同，沿用有线的说明（分辨率、帧率、等第一帧、手机没开放触摸）。
         WirelessPhase.PROJECTING -> {
@@ -114,6 +112,7 @@ private fun endedText(cause: WirelessEndCause, direct: Boolean): String {
     if (reason is WirelessEndReason.Wired) return noticeText(Notice.Ended(EndCause.Session(reason.reason)))
     val text = when (cause) {
         WirelessEndCause.UserStop -> stringResource(R.string.end_user_stop)
+        WirelessEndCause.SettingChanged -> stringResource(R.string.end_setting_changed)
         is WirelessEndCause.Failure -> stringResource(R.string.end_failure, cause.message)
         is WirelessEndCause.Session -> wirelessEndText(cause.reason, direct)
     }

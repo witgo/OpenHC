@@ -45,7 +45,6 @@ class AppSettings(context: Context) {
             ?: DisplayPlan.DEFAULT_UI_SCALE
         set(value) = prefs.edit { putInt(KEY_UI_SCALE, value) }
 
-    /** 用户手填的车机蓝牙地址（原样保存，用的时候再校验）；没填为 null。 */
     /** 「分辨率」：屏幕实际尺寸的百分比（见 [DisplayPlan.RESOLUTION_CHOICES]），默认 100。下次连接生效。 */
     var resolutionPercent: Int
         get() = prefs.getInt(KEY_RESOLUTION, DisplayPlan.DEFAULT_RESOLUTION).takeIf { it in DisplayPlan.RESOLUTION_CHOICES }
@@ -64,6 +63,7 @@ class AppSettings(context: Context) {
         return generated
     }
 
+    /** 用户手填的车机蓝牙地址（原样保存，用的时候再校验）；没填为 null。 */
     var manualBluetoothAddress: String?
         get() = prefs.getString(KEY_MANUAL_BT, null)?.takeIf { it.isNotBlank() }
         set(value) = prefs.edit {

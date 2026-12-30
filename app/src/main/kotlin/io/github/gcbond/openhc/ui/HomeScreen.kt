@@ -395,7 +395,8 @@ private fun IdleButtons(
             PillButton(stringResource(R.string.action_reset_trust), actions.onResetTrustStore, wide = true)
         else -> {
             // 手机插着却没在连（点过停止、还没同意 VPN 授权、插线时界面没开）：给一个连它的按钮，不用拔了重插。
-            val plugged = remember(wired.phase, wired.notice, wireless.phase) { actions.phonePlugged() }
+            // 直接查当前插线状态：用 remember 缓存会在阶段没变时把新插上的手机一直当成没插。
+            val plugged = actions.phonePlugged()
             if (plugged) {
                 PillButton(stringResource(R.string.home_connect_plugged), actions.onStart, primary = wiredOnly, wide = wiredOnly)
             }

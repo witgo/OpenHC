@@ -22,7 +22,13 @@ object IdentityLoader {
         class Invalid(val reason: String) : Result
     }
 
-    fun load(context: Context): Result = IdentityResolution.resolve(readBundled(context))
+    /** 安装包里的身份资产进程内不变：读一次（含失败原因）后复用，避免每次连接/界面刷新都重复读 assets 和解析 JSON。 */
+    @Volatile
+    private var cached: Result? = null
+
+    fun load(context: Context): Result = cached ?: synchronized(this) {
+        cached ?: IdentityResolution.resolve(readBundled(context)).also { cached = it }
+    }
 
     private fun readBundled(context: Context): StoredText = try {
         context.assets.open(IdentityAssets.ASSET_FILE_NAME).use { StoredText.Present(IdentityJson.decodeUtf8(IdentityJson.readLimited(it))) }

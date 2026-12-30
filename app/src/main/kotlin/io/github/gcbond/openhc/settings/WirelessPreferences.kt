@@ -114,33 +114,9 @@ class WirelessPreferences(context: Context) {
         return key !in known
     }
 
-    /**
-     * 调试：每隔多少秒换一个序列号重新发布广播，0 表示不重发。默认 120 秒：手机把序列号变了的广播当成新的发现，
-     * 第一次没连上时会再处理一次；代价是旁边没配对过的手机每次都会再弹一次「发现车机」。
-     */
-    var republishSeconds: Int
-        get() = prefs.getInt(KEY_REPUBLISH_SECONDS, DEFAULT_REPUBLISH_SECONDS).coerceIn(0, MAX_REPUBLISH_SECONDS)
-        set(value) = prefs.edit { putInt(KEY_REPUBLISH_SECONDS, value.coerceIn(0, MAX_REPUBLISH_SECONDS)) }
-
-    /**
-     * 调试：广播里声明「车机用随机地址广播」（默认关）。只在确认车机的广播发送地址不是真实蓝牙地址时试，
-     * 手机看到它以后怎么找车机没有验证。
-     */
-    var declareRandomAddress: Boolean
-        get() = prefs.getBoolean(KEY_RANDOM_ADDRESS, false)
-        set(value) = prefs.edit { putBoolean(KEY_RANDOM_ADDRESS, value) }
-
-    /** 调试：和广播一起挂 GATT 服务（默认开）。实测的手机回连不用它；关掉用来对照。 */
-    var gattServer: Boolean
-        get() = prefs.getBoolean(KEY_GATT, true)
-        set(value) = prefs.edit { putBoolean(KEY_GATT, value) }
-
     companion object {
-        const val DEFAULT_REPUBLISH_SECONDS = 120
-        const val MAX_REPUBLISH_SECONDS = 3600
-
-        /** 设置页给的几个重新发布间隔（秒）。 */
-        val REPUBLISH_CHOICES = intArrayOf(0, 30, 120, 600)
+        /** 每次换序列号重新发布 BLE 广播的间隔（毫秒）：手机把序列号变了的广播当成新的发现，第一次没连上时会再处理一次。 */
+        const val REPUBLISH_MILLIS = 120_000L
 
         private const val FILE = "openhc-wireless"
         private const val KEY_WIRED_ONLY = "wired_only"
@@ -163,8 +139,5 @@ class WirelessPreferences(context: Context) {
          * 有的车机不认，建组时会明说（见 WifiDirectGroupOwner）。所以 OpenHC 支持的系统（安卓 6 起）都算支持。
          */
         val wifiDirectSupported: Boolean get() = true
-        private const val KEY_REPUBLISH_SECONDS = "debug_beacon_republish_seconds"
-        private const val KEY_RANDOM_ADDRESS = "debug_beacon_random_address"
-        private const val KEY_GATT = "debug_beacon_gatt"
     }
 }

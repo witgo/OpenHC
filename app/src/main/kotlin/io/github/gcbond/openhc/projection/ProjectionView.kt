@@ -15,6 +15,7 @@ import android.view.SurfaceView
 import android.view.Window
 import android.widget.FrameLayout
 import io.github.gcbond.openhc.connection.DisplayArea
+import io.github.gcbond.openhc.core.common.diag.LogLimiter
 import io.github.gcbond.openhc.core.hisight.HiSightInput
 import io.github.gcbond.openhc.platform.media.DisplayRefreshRate
 import io.github.gcbond.openhc.platform.media.TouchMapper
@@ -68,6 +69,7 @@ class ProjectionView @JvmOverloads constructor(
     internal var floating = false
     private val surfaceView = SurfaceView(context)
     private val touchMapper = TouchMapper(edgeSlopPx = EDGE_SLOP_DP * resources.displayMetrics.density)
+    private val sizeLogLimiter = LogLimiter(500L)
     private var surface: Surface? = null
     private var surfaceListener: SurfaceListener? = null
     private var attachedDecoder: VideoDecoder? = null
@@ -169,10 +171,13 @@ class ProjectionView @JvmOverloads constructor(
         DisplayArea.onProjectionArea(context, width, height, fullScreen)
         val declaredWidth = DisplayArea.declaredWidth
         val declaredHeight = DisplayArea.declaredHeight
+        val suppressed = sizeLogLimiter.allow("size") ?: return
+        val note = if (suppressed > 0) "（此前同类日志省略 $suppressed 条）" else ""
         Log.i(
             TAG,
             "投屏区域 ${width}x$height，本次声明画布 ${declaredWidth}x$declaredHeight" +
-                if (declaredWidth > 0 && (width != declaredWidth || height != declaredHeight)) "（不一致：按实测区域声明要下次连接才生效）" else "",
+                if (declaredWidth > 0 && (width != declaredWidth || height != declaredHeight)) "（不一致：按实测区域声明要下次连接才生效）" else "" +
+                note,
         )
     }
 

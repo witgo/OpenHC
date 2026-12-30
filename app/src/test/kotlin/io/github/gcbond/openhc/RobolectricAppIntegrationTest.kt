@@ -16,6 +16,7 @@ import org.robolectric.annotation.Config
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -112,6 +113,7 @@ class RobolectricAppIntegrationTest {
         await("预加载快照") { repository.state.value.loaded }
         val snapshot = repository.state.value
         assertTrue(snapshot.loaded)
+        assertNull(snapshot.loadError, "成功加载时不应有加载错误")
         assertTrue(snapshot.wiredOnly)
         assertFalse(snapshot.connectOnBluetooth)
         assertTrue(snapshot.wireless.wifiDirect)

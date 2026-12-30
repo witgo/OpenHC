@@ -253,17 +253,17 @@ class WirelessReducerTest {
     }
 
     @Test
-    fun autoReconnectAttemptKeepsTheLastEndReasonAndTracksTheBeacon() {
+    fun attemptStartedClearsTheLastEndReasonAndTracksTheBeacon() {
         val failed = WirelessEndReason.Failed(SessionStep.PHONE_JOIN, "合成：超时")
         val ended = run(*untilJoin, wireless(WirelessEvent.Ended(failed)), WirelessSignal.AttemptFinished(WirelessEndCause.Session(failed)))
+        assertIs<WirelessNotice.Ended>(ended.notice)
 
-        // 自动回到等待：留着上一次的结束原因。
-        var state = run(WirelessSignal.AttemptStarted(2, autoReconnect = true), from = ended)
-        assertTrue(state.autoReconnect)
-        assertIs<WirelessNotice.Ended>(state.notice)
-        assertTrue(state.waitingForReconnect)
-        // 用户开始的不留。
-        assertNull(run(WirelessSignal.AttemptStarted(2), from = ended).notice)
+        // 每次开始都清掉上一次的结束原因，不再区分「自动回连开始 / 用户开始」，也没有旧等待状态字段。
+        var state = run(WirelessSignal.AttemptStarted(2), from = ended)
+        assertTrue(state.active)
+        assertEquals(2, state.attempt)
+        assertNull(state.notice)
+        assertNull(run(WirelessSignal.AttemptStarted(3, addressMismatch = true, direct = true), from = ended).notice)
 
         state = run(
             wireless(WirelessEvent.PairingReady(qr, "135790")),
@@ -272,21 +272,29 @@ class WirelessReducerTest {
             from = state,
         )
         assertEquals(WirelessPhase.WAITING_FOR_SCAN, state.phase)
-        assertEquals(qr, state.qrCode, "等回连时也显示二维码，新手机照样能扫")
+        assertEquals(qr, state.qrCode)
         assertEquals(BeaconStatus.Advertising(1), state.beacon)
 
         state = run(wireless(WirelessEvent.PhoneBluetoothConnected("02:66:77:88:99:AA")), from = state)
         assertTrue(state.phoneConnected)
-        assertFalse(state.waitingForReconnect, "手机连上之后就不是在等了")
         state = run(WirelessSignal.Beacon(BeaconStatus.Stopped), from = state)
         assertEquals(BeaconStatus.Stopped, state.beacon)
 
         state = run(WirelessSignal.AttemptFinished(WirelessEndCause.UserStop), from = state)
-        assertFalse(state.autoReconnect)
         assertNull(state.beacon)
         assertFalse(state.phoneConnected)
         // 空闲时迟到的广播状态不理。
         assertSame(state, WirelessReducer.reduce(state, WirelessSignal.Beacon(BeaconStatus.Advertising(3))))
+    }
+
+    @Test
+    fun settingChangedEndIsShownAsNotice() {
+        val state = run(WirelessSignal.AttemptStarted(1), WirelessSignal.AttemptFinished(WirelessEndCause.SettingChanged))
+        assertEquals(WirelessPhase.IDLE, state.phase)
+        assertFalse(state.active)
+        val notice = assertIs<WirelessNotice.Ended>(state.notice)
+        assertSame(WirelessEndCause.SettingChanged, notice.cause)
+        assertEquals("设置已更改", WirelessEndCause.SettingChanged.toString())
     }
 
     @Test
@@ -339,5 +347,25 @@ class WirelessReducerTest {
         stopped.onUserStop()
         stopped.onSessionEnded(failed)
         assertEquals(WirelessEndCause.UserStop, stopped.result())
+    }
+
+    @Test
+    fun settingChangedStaysAsTheFirstCauseAndIsNotOverwrittenByUserStop() {
+        val tracker = WirelessEndTracker()
+        tracker.onSettingChanged()
+        tracker.onUserStop()
+        tracker.onFailure("后来的")
+        assertSame(WirelessEndCause.SettingChanged, tracker.result(), "设置更改先记下，后续停止/失败盖不掉")
+
+        val stopped = WirelessEndTracker()
+        stopped.onUserStop()
+        stopped.onSettingChanged()
+        assertSame(WirelessEndCause.UserStop, stopped.result(), "用户先停的，后到的设置更改不覆盖")
+
+        val failed = WirelessEndReason.Failed(SessionStep.PHONE_JOIN, "合成：超时")
+        val another = WirelessEndTracker()
+        another.onSettingChanged()
+        another.onSessionEnded(failed)
+        assertSame(WirelessEndCause.SettingChanged, another.result())
     }
 }

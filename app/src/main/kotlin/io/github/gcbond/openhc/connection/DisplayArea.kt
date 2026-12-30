@@ -50,6 +50,13 @@ internal object DisplayArea {
     @Volatile
     var projectionVisible: Boolean = false
 
+    /** 已落盘的实测区域内存缓存：布局反复回调时不再每次构造 AppSettings/读 SharedPreferences。 */
+    @Volatile
+    private var cachedWindowArea: WindowArea? = null
+
+    @Volatile
+    private var cachedProjectionArea: ProjectionArea? = null
+
     /** 有线和无线取相同的悬浮窗内容区。手机不支持镜像而回到普通桌面时仍用原画布。 */
     fun forConnection(context: Context, settings: AppSettings, fullScreen: Boolean, mirror: Boolean) =
         DisplayPlan.resolve(
@@ -80,12 +87,13 @@ internal object DisplayArea {
     fun onWindowArea(context: Context, width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
         val screen = DeviceInfo.screen(context)
-        val settings = AppSettings(context)
-        val stored = settings.windowArea?.let { WindowArea.parse(it) }
+        val stored = cachedWindowArea ?: AppSettings(context).windowArea?.let { WindowArea.parse(it) }?.also { cachedWindowArea = it }
         val same = stored != null && stored.width == width && stored.height == height &&
             stored.screenWidth == screen.width && stored.screenHeight == screen.height
         if (same) return
-        settings.windowArea = WindowArea(width, height, screen.width, screen.height).encode()
+        val next = WindowArea(width, height, screen.width, screen.height)
+        AppSettings(context).windowArea = next.encode()
+        cachedWindowArea = next
     }
 
     /**
@@ -95,14 +103,15 @@ internal object DisplayArea {
     fun onProjectionArea(context: Context, width: Int, height: Int, fullScreen: Boolean) {
         if (width <= 0 || height <= 0) return
         val screen = DeviceInfo.screen(context)
-        val settings = AppSettings(context)
-        val window = settings.windowArea?.let { WindowArea.parse(it) }
-        val stored = settings.projectionArea?.let { ProjectionArea.parse(it) }
+        val window = cachedWindowArea ?: AppSettings(context).windowArea?.let { WindowArea.parse(it) }?.also { cachedWindowArea = it }
+        val stored = cachedProjectionArea ?: AppSettings(context).projectionArea?.let { ProjectionArea.parse(it) }?.also { cachedProjectionArea = it }
         val same = stored != null && stored.width == width && stored.height == height &&
             stored.fullScreen == fullScreen && stored.window == window &&
             stored.screenWidth == screen.width && stored.screenHeight == screen.height
         if (same) return
-        settings.projectionArea = ProjectionArea(width, height, fullScreen, screen.width, screen.height, window).encode()
+        val next = ProjectionArea(width, height, fullScreen, screen.width, screen.height, window)
+        AppSettings(context).projectionArea = next.encode()
+        cachedProjectionArea = next
     }
 
     /** 连接服务可能先于首页启动，尚未量到系统栏时使用系统默认值。 */

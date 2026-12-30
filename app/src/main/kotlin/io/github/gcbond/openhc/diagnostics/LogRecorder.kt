@@ -81,6 +81,9 @@ internal object LogRecorder {
     /** 写盘/刷盘/滚动失败的累计次数，供导出摘要显示日志可能不完整。 */
     private val writeFailures = java.util.concurrent.atomic.AtomicLong()
 
+    /** 队列满/来不及写而丢弃的总行数（不区分来源，供导出摘要显示）。 */
+    private val droppedLines = java.util.concurrent.atomic.AtomicLong()
+
     private val pid = Process.myPid()
 
     /** 开始记（应用启动时调一次；再调不做什么）。目录建和开文件放到写文件线程，不在主线程做 I/O。 */
@@ -136,11 +139,13 @@ internal object LogRecorder {
             if (critical) {
                 if (queuedCritical.size + lines.size > MAX_CRITICAL_QUEUED_LINES) {
                     droppedCritical += lines.size
+                    droppedLines.addAndGet(lines.size.toLong())
                 } else {
                     queuedCritical.addAll(lines)
                 }
             } else if (queuedOwn.size + lines.size > MAX_OWN_QUEUED_LINES) {
                 droppedOwn += lines.size
+                droppedLines.addAndGet(lines.size.toLong())
             } else {
                 queuedOwn.addAll(lines)
             }
@@ -153,6 +158,7 @@ internal object LogRecorder {
         queueLock.withLock {
             if (queuedSystem.size + 1 > MAX_SYSTEM_QUEUED_LINES) {
                 droppedSystem++
+                droppedLines.incrementAndGet()
             } else {
                 queuedSystem.add(line)
             }
@@ -162,6 +168,9 @@ internal object LogRecorder {
 
     /** 已经发生的日志写盘/刷盘/滚动失败次数（导出摘要用）。 */
     fun writeFailures(): Long = writeFailures.get()
+
+    /** 队列满/来不及写而丢弃的总行数（导出摘要用）。 */
+    fun droppedLines(): Long = droppedLines.get()
 
     /** 写文件线程：首次先开目录和文件（不在主线程做 I/O），之后有新行就写，写完一批 flush 一次。 */
     private fun writerLoop() {

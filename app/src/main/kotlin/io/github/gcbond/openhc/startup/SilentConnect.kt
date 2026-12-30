@@ -24,6 +24,7 @@ import io.github.gcbond.openhc.wireless.WirelessUiState
 internal class SilentBootWatch(
     private val app: OpenHcApp,
     private val pending: BroadcastReceiver.PendingResult?,
+    private val onFinished: () -> Unit = {},
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private val atMillis = System.currentTimeMillis()
@@ -78,6 +79,7 @@ internal class SilentBootWatch(
                 SilentConnectPolicy.outcome(route, result)?.let { record(it) }
                 Log.i(BootStart.TAG, "开机静默连接：$result（${snapshotText()}），不打开界面")
                 pending?.finish()
+                onFinished()
             }
         }
     }
@@ -105,7 +107,7 @@ internal class SilentBootWatch(
         done = true
         handler.removeCallbacksAndMessages(null)
         Log.i(BootStart.TAG, "开机静默连接：$why，改为打开界面")
-        BootLaunchWatch(app, pending).start()
+        BootLaunchWatch(app, pending, onFinished).start()
     }
 
     private fun record(outcome: BootOutcome) {

@@ -44,6 +44,7 @@ import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
 import io.github.gcbond.openhc.platform.bluetooth.RfcommClient
 import io.github.gcbond.openhc.platform.bluetooth.RfcommServer
 import io.github.gcbond.openhc.R
+import io.github.gcbond.openhc.WirelessRuntimeConfig
 import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.VideoDecoder
 import io.github.gcbond.openhc.platform.wifi.CarHotspot
@@ -129,6 +130,7 @@ class WirelessController(
     private val phoneOnCable: () -> Boolean = { false },
     /** 应用对象持有的同一份状态流：界面在控制器创建前就能显示空闲状态。 */
     stateHolder: WirelessStateHolder = WirelessStateHolder(),
+    private val tuning: WirelessRuntimeConfig = WirelessRuntimeConfig(),
 ) {
 
     /** 前台服务监听：要不要留在前台、通知内容要不要更新。在主线程上回调。 */
@@ -196,7 +198,7 @@ class WirelessController(
     private var attempt: Attempt? = null
     private var attemptCounter = 0
     /** 车机主动回连什么时候拨、拨谁（冷却、一次蓝牙连接只拨一次）。 */
-    private val triggers = ReconnectTriggers(RECONNECT_COOLDOWN_MS)
+    private val triggers = ReconnectTriggers(tuning.reconnectCooldownMs)
 
     /** 有线在等插线时来了要拨的手机：先请有线停下，等它停好再拨（[onWiredChanged]）。 */
     private var pendingAfterWired: PendingReconnect? = null
@@ -215,6 +217,9 @@ class WirelessController(
      * 什么时候开、什么时候关见 [syncHotspotStandby]。
      */
     private var hotspotStandby = false
+
+    /** 上一次完成收尾的连接编号：连接收尾后的 WiFi 恢复日志仍能标出是哪一次。 */
+    private var lastFinishedId = 0
 
     /** 最近一次无线停下是不是用户点了停止（给「退出后恢复车机 WiFi」）。 */
     private var lastEndByUser = false
@@ -352,7 +357,7 @@ class WirelessController(
         if (current != null && isWaiting(current)) {
             Log.i(TAG, "打开了只用数据线连接，停止第 ${current.id} 次无线连接（手机还没连上）")
             current.stopReason = StopReason.AUTO_OFF
-            current.causes.onUserStop()
+            current.causes.onSettingChanged()
             apply(WirelessSignal.StopRequested)
             teardown(current)
         } else if (current == null) {
@@ -447,7 +452,7 @@ class WirelessController(
         wantsForeground = false
         val current = attempt
         if (current == null) {
-            if (state.value.autoReconnect) setAutoHold(AutoHold.FOREGROUND_UNAVAILABLE) else block(WirelessNotice.StartFailed(message))
+            block(WirelessNotice.StartFailed(message))
         } else {
             current.causes.onFailure(message)
             apply(WirelessSignal.StopRequested)
@@ -544,6 +549,10 @@ class WirelessController(
         val clarity = ClarityPreferences(app).clarity
         val audio = AudioPreferences(app).toSettings()
         val mic = AudioPreferences(app).micSettings(MicPermission.granted(app))
+        val carHotspot = wirelessPrefs.carHotspotSettings()
+        if (wirelessPrefs.carHotspot && carHotspot == null) {
+            return blocked(kind, WirelessNotice.StartFailed(app.getString(R.string.wireless_notice_car_hotspot_missing)), AutoHold.START_FAILED)
+        }
         val beacon = if (kind == Kind.RECONNECT) null else beaconPlan(kind, adapter)
         val config = try {
             WirelessReceiverConfig(
@@ -570,10 +579,6 @@ class WirelessController(
             return blocked(kind, WirelessNotice.StartFailed(app.getString(R.string.wireless_notice_foreground_failed)), AutoHold.FOREGROUND_UNAVAILABLE)
         }
 
-        val carHotspot = wirelessPrefs.carHotspotSettings()
-        if (wirelessPrefs.carHotspot && carHotspot == null) {
-            return blocked(kind, WirelessNotice.StartFailed(app.getString(R.string.wireless_notice_car_hotspot_missing)), AutoHold.START_FAILED)
-        }
         val directGroup = carHotspot == null && wirelessPrefs.usesWifiDirect
         // 和其他「下次连接生效」的设置一样，开始时读定。
         val carHotspotAutoOpen = carHotspot != null && CarHotspotAutoPreferences(app).enabled
@@ -647,9 +652,9 @@ class WirelessController(
             return null
         }
         return ReconnectBeacon.Options(
-            gatt = wirelessPrefs.gattServer,
-            republishMillis = wirelessPrefs.republishSeconds * 1000L,
-            declareRandomAddress = wirelessPrefs.declareRandomAddress,
+            gatt = true,
+            republishMillis = WirelessPreferences.REPUBLISH_MILLIS,
+            declareRandomAddress = false,
         )
     }
 
@@ -722,7 +727,7 @@ class WirelessController(
 
     /**
      * 拨 [address]：先判前置条件（不满足只在界面上一行说明，不弹界面），有线在等插线时按 [preemptWired] 请它让出，
-     * 界面不在前台先带到前台、等 [SURFACE_WAIT_MS] 后确认界面真出来了再拨（出不来就不拨：开不了热点，拨了也白拨、手机还会记一次失败）。
+     * 界面不在前台先带到前台、等 [tuning.surfaceWaitMs] 后确认界面真出来了再拨（出不来就不拨：开不了热点，拨了也白拨、手机还会记一次失败）。
      * [resumeWiredAfter]：有线是为这次让出来的，这次没拨成、或连接结束后让有线回到等插线。
      * 真的开始拨了才记进拨号规则（[begin] 里 [ReconnectTriggers.commitDial]），没拨成不占名额。
      */
@@ -773,7 +778,7 @@ class WirelessController(
             if (attempt == null) giveUp()
             return
         }
-        Log.i(TAG, "车机主动拨手机（${MacText.mask(address)}）：$why；界面带到前台 $SURFACE_WAIT_MS 毫秒后再拨")
+        Log.i(TAG, "车机主动拨手机（${MacText.mask(address)}）：$why；界面带到前台 $tuning.surfaceWaitMs 毫秒后再拨")
         cancelWaitingForUi()
         waitingForUi = true
         waitingForUiResumeWired = resumeWiredAfter
@@ -806,7 +811,7 @@ class WirelessController(
             }
         }
         waitingForUiTask = task
-        handler.postDelayed(task, SURFACE_WAIT_MS)
+        handler.postDelayed(task, tuning.surfaceWaitMs)
     }
 
     /** 用户停止、切换设置或开始其它操作时取消等待界面的延时拨号，避免过一会儿又被拨起来。 */
@@ -1002,7 +1007,7 @@ class WirelessController(
          * 车机这边的焦点变化投到协议线程上经桥接发给手机。
          */
         val audio: AudioOutput = AudioOutput(
-            app, AUDIO_ID_BASE + id,
+            app, tuning.audioIdBase + id,
             wireless = true,
             mediaFocusChanged = { held -> MediaKeys.mediaFocus(keys, held) },
         ) { change -> runner.submit { bridge.sendAudioFocus(change) } }
@@ -1011,7 +1016,7 @@ class WirelessController(
          * （日志里只有 MicSessionEstablished，没有任何 OpenHC-Mic 记录），微信语音只能靠手机自己的麦克风，
          * 车机扬声器的声音被手机麦克风收进去再送回来，就成了回音。有线一直有传，无线漏了。
          */
-        val mic: MicInput = MicInput(app, AUDIO_ID_BASE + id)
+        val mic: MicInput = MicInput(app, tuning.audioIdBase + id)
         val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio, mic)
         private val results = RunnerResults()
         val executor = WirelessPlatformExecutor(
@@ -1212,7 +1217,7 @@ class WirelessController(
     private fun watchTermination(current: Attempt) {
         thread(name = "OpenHC-WirelessWatch-${current.id}", isDaemon = true) {
             try {
-                while (!current.runner.awaitTermination(WATCH_SLICE_MS)) {
+                while (!current.runner.awaitTermination(tuning.watchSliceMs)) {
                     // 一直等到执行器结束。
                 }
             } catch (e: InterruptedException) {
@@ -1273,8 +1278,9 @@ class WirelessController(
             attempt = null
             inputTarget = null
         }
+        lastFinishedId = current.id
         val cause = current.causes.result()
-        Log.i(TAG, "第 ${current.id} 次无线连接已收尾：$cause")
+        Log.i(TAG, "第 ${current.id} 次无线连接已收尾：$cause；${current.runner.snapshot()}")
         apply(WirelessSignal.AttemptFinished(cause))
         afterAttempt(current)
     }
@@ -1399,7 +1405,7 @@ class WirelessController(
             warmHotspot()
         } else {
             LocalHotspotOwner.existing()?.coolDown()
-            wifiRestore.onConnectionOver(userStopped = lastEndByUser)
+            wifiRestore.onConnectionOver(userStopped = lastEndByUser, id = current?.id ?: lastFinishedId)
         }
     }
 
@@ -1410,22 +1416,12 @@ class WirelessController(
     }
 
     private companion object {
-        /** 同一台手机两次车机主动回连之间至少隔这么久。 */
-        const val RECONNECT_COOLDOWN_MS = 60_000L
-
-        /** 车机主动回连时界面不在前台：带到前台后等这么久再拨（界面一般 1 秒内出来；出不来也照拨）。 */
-        const val SURFACE_WAIT_MS = 1_500L
-
         const val TAG = "OpenHC-Wireless"
 
         /** 与有线共用同一份配对记录：同一台手机有线、无线配一次就行。 */
         const val TRUST_DIR = "trust"
 
-        /** 声音日志里的连接编号：无线的从 1001 起，和有线的 1、2、3… 分开。 */
-        const val AUDIO_ID_BASE = 1000
-
         /** 广播序列号的取值个数（1 字节）。 */
         const val SEQUENCE_RANGE = 256
-        const val WATCH_SLICE_MS = 60_000L
     }
 }

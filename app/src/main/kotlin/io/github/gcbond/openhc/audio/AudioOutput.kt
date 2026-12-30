@@ -2,6 +2,7 @@ package io.github.gcbond.openhc.audio
 
 import android.content.Context
 import android.os.SystemClock
+import io.github.gcbond.openhc.core.common.diag.LogLimiter
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioBus
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioCodec
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioEndReason
@@ -160,8 +161,14 @@ internal class AudioOutput(
         fun label(): String = "${key.route.label}（${AudioBus.laneLabel(key.lane)}）"
     }
 
+    private val eventLogLimiter = LogLimiter(EVENT_LOG_INTERVAL_MILLIS, 32)
+
     override fun onAudioEvent(event: AudioEvent) {
-        Log.i(TAG, "[$attemptId] $event")
+        val suppressed = eventLogLimiter.allow(event.javaClass.simpleName)
+        if (suppressed != null) {
+            val note = if (suppressed > 0) "（此前同类音频事件省略 $suppressed 条）" else ""
+            Log.i(TAG, "[$attemptId] $event$note")
+        }
         capture()?.onEvent(event)
         when (event) {
             is AudioEvent.Requested -> synchronized(lock) { callAudio.requested(event.stream) }
@@ -504,6 +511,9 @@ internal class AudioOutput(
     }
 
     private companion object {
+        /** 同类音频事件日志的最小间隔：对端重复通知事件时不刷屏，放行时附上省略条数。 */
+        const val EVENT_LOG_INTERVAL_MILLIS = 1_000L
+
         const val TAG = "OpenHC-Audio"
 
         /** 每一路每这么多包记一行统计（媒体 AAC 约 10 秒）。 */

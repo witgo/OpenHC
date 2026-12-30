@@ -239,7 +239,10 @@ private fun CarHotspotFields(state: WirelessSettingsState) {
     ChoiceRow(
         title = stringResource(R.string.settings_car_hotspot_band),
         summary = stringResource(R.string.settings_car_hotspot_band_summary),
-        options = listOf("2.4 GHz", "5 GHz"),
+        options = listOf(
+            stringResource(R.string.settings_car_hotspot_band_2g),
+            stringResource(R.string.settings_car_hotspot_band_5g),
+        ),
         selected = if (state.carHotspotFiveGhz) 1 else 0,
         description = stringResource(R.string.settings_car_hotspot_band_hint),
     ) { state.changeCarHotspotFiveGhz(it == 1) }

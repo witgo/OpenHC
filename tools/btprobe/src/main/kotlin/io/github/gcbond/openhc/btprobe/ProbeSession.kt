@@ -17,6 +17,8 @@ import kotlin.concurrent.thread
 /**
  * 检测状态放在进程里而不是 Activity 里：界面重建不丢结果，也不打断正在进行的检测。
  * 界面状态只在主线程上改；检测线程通过 Handler 把结果送过来。
+ *
+ * 这是独立探针应用（不打包进 OpenHC），直接用 `android.util.Log` 写 logcat 便于真机对照排查。
  */
 object ProbeSession {
 

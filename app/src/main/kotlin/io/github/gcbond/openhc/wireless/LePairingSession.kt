@@ -370,6 +370,11 @@ internal object LePairingNames {
         }
 
     private var waitingForBluetooth = false
+    private var pendingReceiver: BroadcastReceiver? = null
+    private var pendingTimeout: Runnable? = null
+
+    /** 等蓝牙打开的最长时间：超过就不再一直占着广播接收器，下次启动/下次开机再试。 */
+    private const val RESTORE_WAIT_MS = 10 * 60_000L
 
     private val writer = Executors.newSingleThreadExecutor { r ->
         Thread(r, "OpenHC-LePairNames").apply {
@@ -457,7 +462,7 @@ internal object LePairingNames {
         }
     }
 
-    /** 本进程里蓝牙打开时再改一次（一次性，改成了就注销）。 */
+    /** 本进程里蓝牙打开时再改一次（一次性，改成了或超时就注销）。 */
     @Synchronized
     private fun restoreWhenBluetoothOn(context: Context) {
         if (waitingForBluetooth) return
@@ -467,22 +472,39 @@ internal object LePairingNames {
                 val state = intent?.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                 if (state != BluetoothAdapter.STATE_ON) return
                 if (restoreIfNeeded(app, "蓝牙打开了") || saved(app) == null) {
-                    synchronized(this@LePairingNames) { waitingForBluetooth = false }
-                    try {
-                        app.unregisterReceiver(this)
-                    } catch (e: IllegalArgumentException) {
-                        // 已经注销过。
-                    }
+                    clearPending(app, this)
                 }
             }
+        }
+        val timeout = Runnable {
+            Log.i(TAG, "等蓝牙打开超时，先注销广播；下次启动或下次开机再改回名称")
+            clearPending(app, receiver)
         }
         try {
             ContextCompat.registerReceiver(
                 app, receiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED,
             )
+            pendingReceiver = receiver
+            pendingTimeout = timeout
             waitingForBluetooth = true
+            main.removeCallbacks(timeout)
+            main.postDelayed(timeout, RESTORE_WAIT_MS)
         } catch (e: RuntimeException) {
             Log.w(TAG, "注册不了蓝牙开关的广播：${e.message}")
+        }
+    }
+
+    @Synchronized
+    private fun clearPending(app: Context, receiver: BroadcastReceiver) {
+        if (pendingReceiver !== receiver) return
+        pendingTimeout?.let { main.removeCallbacks(it) }
+        pendingTimeout = null
+        pendingReceiver = null
+        waitingForBluetooth = false
+        try {
+            app.unregisterReceiver(receiver)
+        } catch (e: IllegalArgumentException) {
+            // 已经注销过。
         }
     }
 
