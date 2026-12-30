@@ -44,6 +44,8 @@ internal class PhoneDataChannel(
     private enum class Link { NONE, BINDING, CONNECTING, CONNECTED }
 
     private val key = sessionKey.copyOf()
+    private var keySpec: SecretKeySpec? = SecretKeySpec(key, "AES")
+    private var cipher: Cipher? = Cipher.getInstance("AES/GCM/NoPadding")
     private var networkReplied = false
     private var announced = false
     private var subscribed = false
@@ -171,9 +173,11 @@ internal class PhoneDataChannel(
         }
     }
 
-    /** 会话结束：清掉密钥。连接由调用方关。 */
+    /** 会话结束：清掉密钥并丢弃复用的密钥/密码对象，避免销毁后仍能解密。连接由调用方关。 */
     fun close() {
         key.fill(0)
+        keySpec = null
+        cipher = null
         reset()
     }
 
@@ -228,9 +232,11 @@ internal class PhoneDataChannel(
     }
 
     private fun decrypt(payload: ByteArray): ByteArray? = try {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_BITS, payload, 0, IV_BYTES))
-        cipher.doFinal(payload, IV_BYTES, payload.size - IV_BYTES)
+        // 单条连接的数据帧在同一线程串行处理：复用 Cipher 和密钥对象，只按帧重新初始化 IV。
+        val c = cipher ?: return null
+        val k = keySpec ?: return null
+        c.init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(TAG_BITS, payload, 0, IV_BYTES))
+        c.doFinal(payload, IV_BYTES, payload.size - IV_BYTES)
     } catch (e: GeneralSecurityException) {
         null
     }

@@ -201,7 +201,7 @@ class KotlinAccessoryAuthenticator(
             HiChainCode.ADD_AUTHINFO_RESPONSE, HiChainCode.REMOVE_AUTHINFO_RESPONSE,
             HiChainCode.SEC_CLONE_START_REQUEST, HiChainCode.SEC_CLONE_ACK_REQUEST,
             -> throw HcFailure(HcError.BUILD_OBJECT_FAILED)
-            else -> throw HcFailure(HcError.UNKNOW_MESSAGE)
+            else -> throw HcFailure(HcError.UNKNOWN_MESSAGE)
         }
     }
 

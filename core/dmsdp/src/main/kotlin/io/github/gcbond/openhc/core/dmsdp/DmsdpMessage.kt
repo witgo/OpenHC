@@ -142,3 +142,16 @@ internal fun DmsdpMessage.contentLengthMatches(): Boolean {
     if (!isAsciiDecimal(declared) || declared.length > 9) return false
     return declared.toInt() == bodySize
 }
+
+/** 正文里 `msdp_trigger_method: 值` 这一行的值（名字不分大小写）；正文没有时也看同名头部。 */
+internal fun dmsdpTriggerMethod(message: DmsdpMessage): String? {
+    if (message.bodySize > 0) {
+        for (line in String(message.body, Charsets.ISO_8859_1).split('\n')) {
+            val colon = line.indexOf(':')
+            if (colon > 0 && line.substring(0, colon).trim().equals("msdp_trigger_method", ignoreCase = true)) {
+                return line.substring(colon + 1).trim()
+            }
+        }
+    }
+    return message.header("msdp_trigger_method")
+}

@@ -627,7 +627,7 @@ internal class VirtualModemSession(
             note("虚拟 Modem 收到未实现的请求，没有应答")
             return
         }
-        val trigger = triggerMethod(message)
+        val trigger = dmsdpTriggerMethod(message)
         when {
             trigger.equals(TRIGGER_OPTIONS, ignoreCase = true) -> onTriggerOptions(message)
             trigger.equals(TRIGGER_TEARDOWN, ignoreCase = true) || trigger.equals(TRIGGER_CLOSE, ignoreCase = true) ->
@@ -849,7 +849,6 @@ internal class VirtualModemSession(
 
         private val CSEQ_PATTERN = Regex("[0-9]{1,9}")
         private val SESSION_PATTERN = Regex("-?[0-9]{1,19}")
-        private const val TRIGGER_FIELD = "msdp_trigger_method"
 
         /**
          * 车机发起通话下行（扬声器侧）的 SETUP。头部与媒体扬声器完全一致：车机是接收方，
@@ -894,17 +893,7 @@ internal class VirtualModemSession(
             ),
         )
 
-        /** 正文里 `msdp_trigger_method: 值` 这一行的值（名字不分大小写）；正文没有时也看同名头部。 */
-        fun triggerMethod(message: DmsdpMessage): String? {
-            if (message.bodySize > 0) {
-                for (line in String(message.body, Charsets.ISO_8859_1).split('\n')) {
-                    val colon = line.indexOf(':')
-                    if (colon > 0 && line.substring(0, colon).trim().equals(TRIGGER_FIELD, ignoreCase = true)) {
-                        return line.substring(colon + 1).trim()
-                    }
-                }
-            }
-            return message.header(TRIGGER_FIELD)
-        }
+        /** 兼容旧调用：委托给共享解析。 */
+        fun triggerMethod(message: DmsdpMessage): String? = dmsdpTriggerMethod(message)
     }
 }

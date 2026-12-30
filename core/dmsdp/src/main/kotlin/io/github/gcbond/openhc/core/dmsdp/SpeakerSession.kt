@@ -369,7 +369,7 @@ internal class SpeakerSession(
             unhandled(message, "扬声器服务收到未实现的请求，没有应答")
             return
         }
-        val trigger = triggerMethod(message)
+        val trigger = dmsdpTriggerMethod(message)
         when {
             trigger.equals(TRIGGER_OPTIONS, ignoreCase = true) -> onOptions(message, nowMillis)
             // CLOSE：老鸿蒙拆掉数据会话之后紧跟着发（2026-11 实机每 3 秒一轮），和 TEARDOWN 一样回 200、关掉对得上的会话。
@@ -637,8 +637,6 @@ internal class SpeakerSession(
         const val PARA_AUDIO = "ParaAudio"
         const val AUDIO_PARAMETER = "AudioParameter"
 
-        /** 正文里触发字段的名字。 */
-        const val TRIGGER_FIELD = "msdp_trigger_method"
         const val TRIGGER_OPTIONS = "OPTIONS"
         const val TRIGGER_TEARDOWN = "TEARDOWN"
         const val TRIGGER_CLOSE = "CLOSE"
@@ -715,19 +713,8 @@ internal class SpeakerSession(
             return DmsdpMessage.encode("SETUP * ${DmsdpMessage.VERSION}", headers)
         }
 
-        /** 正文里 `msdp_trigger_method: 值` 这一行的值；正文没有时也看同名头部。 */
-        fun triggerMethod(message: DmsdpMessage): String? {
-            if (message.bodySize > 0) {
-                val text = String(message.body, Charsets.ISO_8859_1)
-                for (line in text.split('\n')) {
-                    val colon = line.indexOf(':')
-                    if (colon > 0 && line.substring(0, colon).trim().equals(TRIGGER_FIELD, ignoreCase = true)) {
-                        return line.substring(colon + 1).trim()
-                    }
-                }
-            }
-            return message.header(TRIGGER_FIELD)
-        }
+        /** 兼容旧调用：委托给共享解析，避免各会话各自维护一份触发字段解析。 */
+        fun triggerMethod(message: DmsdpMessage): String? = dmsdpTriggerMethod(message)
 
         /** ParaAudio 是 `名=值` 用分号隔开（也接受逗号）；缺的或不合理的按 48kHz、双声道、16 位。 */
         fun streamInfo(sessionId: String, parameters: String, transport: AudioTransport, codec: AudioCodec): AudioStreamInfo {

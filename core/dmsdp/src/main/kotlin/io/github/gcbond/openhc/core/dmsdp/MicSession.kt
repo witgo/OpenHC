@@ -199,7 +199,7 @@ internal class MicSession(
     private fun onRequest(message: DmsdpMessage) {
         when (message.method) {
             SET_PARAMETER -> {
-                val trigger = triggerMethod(message)
+                val trigger = dmsdpTriggerMethod(message)
                 when {
                     trigger.equals(TRIGGER_OPTIONS, ignoreCase = true) -> onTriggerOptions(message)
                     // CLOSE 和 TEARDOWN 一样处理：回 200，关掉对得上的会话。
@@ -444,11 +444,8 @@ internal class MicSession(
         /** 一个 AAC-LC 帧的采样数。 */
         const val AAC_FRAME_SAMPLES = 1024
 
-        /** 手机按「采样率 × 声道 × 位深」不超过它就用 PCM（没给编码号时照此推断）。 */
-        private const val PCM_BITRATE_LIMIT = 520_000
         private const val MAX_CSEQ_DIGITS = 9
         private const val MAX_LISTENER_FAILURE_NOTES = 3
-        private const val MAX_PARAMETER_CHARS = 200
         private val SESSION_ID = Regex("-?[0-9]{1,19}")
 
         /** 对触发、拆除、设参的 200：头部依次是 ServiceID、ServiceType、DataSessionID、CSeq（手机的）。 */
@@ -497,20 +494,8 @@ internal class MicSession(
                 ),
             )
 
-        /** 正文里 `msdp_trigger_method: 值` 这一行的值（名字不分大小写）；正文没有时也看同名头部。 */
-        fun triggerMethod(message: DmsdpMessage): String? {
-            if (message.bodySize > 0) {
-                for (line in String(message.body, Charsets.ISO_8859_1).split('\n')) {
-                    val colon = line.indexOf(':')
-                    if (colon > 0 && line.substring(0, colon).trim().equals(TRIGGER_FIELD, ignoreCase = true)) {
-                        return line.substring(colon + 1).trim()
-                    }
-                }
-            }
-            return message.header(TRIGGER_FIELD)
-        }
-
-        private const val TRIGGER_FIELD = "msdp_trigger_method"
+        /** 兼容旧调用：委托给共享解析。 */
+        fun triggerMethod(message: DmsdpMessage): String? = dmsdpTriggerMethod(message)
 
         /**
          * `Transport` 里 `client_port=P-Q` 的两个数（Q 可以是负数，例如 `P--1`；只写一个数时 Q 按 -1）。
@@ -533,34 +518,7 @@ internal class MicSession(
             return rtp to rtcp
         }
 
-        /**
-         * `SampleRate=..;Format=..;ChannelNum=..;Codec=..`（分号或逗号分隔、名字不分大小写）。缺采样率按 48000、
-         * 缺声道按 2、缺位深按 16；缺编码号时照手机的规则推断（比特率不超过 520000 用 PCM，否则 AAC）。
-         * 只支持 16 位、1～2 声道、8000～48000Hz，其他返回 null。
-         */
-        fun parseParameters(sessionId: String, text: String): MicParameters? {
-            val values = HashMap<String, String>()
-            for (part in text.split(';', ',')) {
-                val eq = part.indexOf('=')
-                if (eq > 0) values[part.substring(0, eq).trim().lowercase()] = part.substring(eq + 1).trim()
-            }
-            fun number(name: String): Int? = values[name]?.takeIf { it.length in 1..6 && isAsciiDecimal(it) }?.toInt()
-            val sampleRate = number("samplerate") ?: DEFAULT_SAMPLE_RATE
-            val channels = number("channelnum") ?: DEFAULT_CHANNELS
-            val bits = number("format") ?: DEFAULT_BITS
-            if (sampleRate !in 8_000..48_000 || channels !in 1..2 || bits != DEFAULT_BITS) return null
-            val codec = if (values.containsKey("codec")) {
-                MicCodec.fromPara(number("codec") ?: return null) ?: return null
-            } else if (sampleRate.toLong() * channels * bits <= PCM_BITRATE_LIMIT) {
-                MicCodec.PCM
-            } else {
-                MicCodec.AAC
-            }
-            return MicParameters(sessionId, sampleRate, channels, bits, codec, text.take(MAX_PARAMETER_CHARS))
-        }
-
-        private const val DEFAULT_SAMPLE_RATE = 48_000
-        private const val DEFAULT_CHANNELS = 2
-        private const val DEFAULT_BITS = 16
+        /** 兼容旧调用：委托给公共参数解析，避免音视频/麦克风两套解析规则不一致。 */
+        fun parseParameters(sessionId: String, text: String): MicParameters? = MicParameters.parse(sessionId, text)
     }
 }

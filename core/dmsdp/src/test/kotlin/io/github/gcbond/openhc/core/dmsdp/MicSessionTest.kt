@@ -4,6 +4,7 @@ import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
 import io.github.gcbond.openhc.core.dmsdp.audio.MicCodec
 import io.github.gcbond.openhc.core.dmsdp.audio.MicEndReason
 import io.github.gcbond.openhc.core.dmsdp.audio.MicEvent
+import io.github.gcbond.openhc.core.dmsdp.audio.MicParameters
 import io.github.gcbond.openhc.core.dmsdp.audio.MicProfile
 import io.github.gcbond.openhc.core.dmsdp.audio.MicStreamListener
 import javax.crypto.Cipher
@@ -471,6 +472,75 @@ class MicSessionTest {
         assertNull(MicSession.parseParameters("1", "SampleRate=96000;Format=16;ChannelNum=1;Codec=1"))
         assertNull(MicSession.parseParameters("1", "SampleRate=16000;Format=16;ChannelNum=6;Codec=1"))
         assertNull(MicSession.parseParameters("1", "SampleRate=16000;Format=16;ChannelNum=1;Codec=x"))
+    }
+
+    /** 数字字段收紧为 1..6 位纯数字：边界行为与旧 MicSession.parseParameters 一致。 */
+    @Test
+    fun parameterNumericBoundariesMatchOldMicSessionRules() {
+        // '+' 号不被接受：回落到默认值，而不是把 +16000 当 16000。
+        val plusRate = MicParameters.parse("1", "SampleRate=+16000;Format=16;ChannelNum=1;Codec=1")!!
+        assertEquals(48_000, plusRate.sampleRate)
+        assertEquals(1, plusRate.channels)
+        assertEquals(16, plusRate.bitsPerSample)
+        assertEquals(MicCodec.PCM, plusRate.codec)
+        val plusChannel = MicParameters.parse("1", "SampleRate=16000;Format=16;ChannelNum=+1;Codec=1")!!
+        assertEquals(2, plusChannel.channels, "ChannelNum=+1 回落默认双声道")
+        assertNull(MicParameters.parse("1", "SampleRate=16000;Format=16;ChannelNum=1;Codec=+1"), "Codec 写着 +1 视为无效")
+
+        // 负数不按数值接受：回落默认采样率（若被接受会因超出范围而返回 null）。
+        val negativeRate = MicParameters.parse("1", "SampleRate=-16000;Format=16;ChannelNum=1;Codec=1")!!
+        assertEquals(48_000, negativeRate.sampleRate)
+
+        // 数字部分最长 6 位：7 位以上即使数值本身合法也视为无效。
+        val longRate = MicParameters.parse("1", "SampleRate=00008000;Format=16;ChannelNum=1;Codec=1")!!
+        assertEquals(48_000, longRate.sampleRate, "8 位数字不被接受，回落默认采样率")
+        val longChannel = MicParameters.parse("1", "SampleRate=16000;Format=16;ChannelNum=00000001;Codec=1")!!
+        assertEquals(2, longChannel.channels, "8 位声道数不被接受，回落默认双声道")
+        assertNull(MicParameters.parse("1", "SampleRate=16000;Format=16;ChannelNum=1;Codec=0000001"), "7 位 Codec 不被接受")
+
+        // 6 位以内允许前导零；名字和值两侧空白由 trim 去掉。
+        val leading = MicParameters.parse("1", " SampleRate = 048000 ; Format=16; ChannelNum=01; Codec=01 ")!!
+        assertEquals(48_000, leading.sampleRate)
+        assertEquals(1, leading.channels)
+        assertEquals(16, leading.bitsPerSample)
+        assertEquals(MicCodec.PCM, leading.codec)
+
+        // 含字母/非纯数字不按数值接受；空值对可选字段回落默认，对 Codec 视为无效。
+        val nonDigit = MicParameters.parse("1", "SampleRate=16k;Format=16;ChannelNum=1a;Codec=1")!!
+        assertEquals(48_000, nonDigit.sampleRate)
+        assertEquals(2, nonDigit.channels)
+        assertEquals(16, nonDigit.bitsPerSample)
+        assertEquals(MicCodec.PCM, nonDigit.codec)
+        assertNull(MicParameters.parse("1", "SampleRate=16000;Format=16;ChannelNum=1;Codec=1x"))
+
+        assertNull(MicParameters.parse("1", "SampleRate=16000;Format=16;ChannelNum=1;Codec="), "空 Codec 无效")
+        val emptyDefaults = MicParameters.parse("1", "SampleRate=;Format=;ChannelNum=;")!!
+        assertEquals(48_000, emptyDefaults.sampleRate)
+        assertEquals(2, emptyDefaults.channels)
+        assertEquals(16, emptyDefaults.bitsPerSample)
+        assertEquals(MicCodec.AAC, emptyDefaults.codec, "默认 48kHz 立体声推断成 AAC")
+
+        // MicSession 的兼容入口逐字段等于公共解析。
+        val inputs = listOf(
+            "SampleRate=16000;Format=16;ChannelNum=1;Codec=1",
+            "SampleRate=+16000;Format=16;ChannelNum=+1;Codec=1",
+            "SampleRate=16000;Format=16;ChannelNum=1;Codec=+1",
+            "SampleRate=00008000;Format=16;ChannelNum=1;Codec=1",
+            "SampleRate=16000;Format=16;ChannelNum=1;Codec=0000001",
+        )
+        for (text in inputs) {
+            val old = MicSession.parseParameters("s1", text)
+            val now = MicParameters.parse("s1", text)
+            assertEquals(old == null, now == null, text)
+            if (old != null && now != null) {
+                assertEquals(old.dataSessionId, now.dataSessionId, text)
+                assertEquals(old.sampleRate, now.sampleRate, text)
+                assertEquals(old.channels, now.channels, text)
+                assertEquals(old.bitsPerSample, now.bitsPerSample, text)
+                assertEquals(old.codec, now.codec, text)
+                assertEquals(old.parameters, now.parameters, text)
+            }
+        }
     }
 
     /**

@@ -99,7 +99,8 @@ class MicParameters(
                 val eq = part.indexOf('=')
                 if (eq > 0) values[part.substring(0, eq).trim().lowercase()] = part.substring(eq + 1).trim()
             }
-            fun number(name: String): Int? = values[name]?.toIntOrNull()
+            fun number(name: String): Int? =
+                values[name]?.takeIf { it.length in 1..6 && it.all { c -> c in '0'..'9' } }?.toIntOrNull()
             val sampleRate = number("samplerate") ?: 48_000
             val channels = number("channelnum") ?: 2
             val bits = number("format") ?: 16

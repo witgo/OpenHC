@@ -115,14 +115,6 @@ class WirelessPreferences(context: Context) {
     }
 
     /**
-     * 旧设置「无线自动回连」：车机空闲时发 BLE 广播、开蓝牙监听，等手机自己连上来。已不再自动进入，设置页去掉了这一项，
-     * 相关代码待删。
-     */
-    var autoReconnect: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_RECONNECT, true)
-        set(value) = prefs.edit { putBoolean(KEY_AUTO_RECONNECT, value) }
-
-    /**
      * 调试：每隔多少秒换一个序列号重新发布广播，0 表示不重发。默认 120 秒：手机把序列号变了的广播当成新的发现，
      * 第一次没连上时会再处理一次；代价是旁边没配对过的手机每次都会再弹一次「发现车机」。
      */
@@ -159,7 +151,6 @@ class WirelessPreferences(context: Context) {
         private const val KEY_CAR_HOTSPOT_PASSWORD = "car_hotspot_password"
         private const val KEY_CAR_HOTSPOT_5G = "car_hotspot_5g"
         private const val KEY_CONNECT_ON_BLUETOOTH = "connect_on_bluetooth"
-        private const val KEY_AUTO_RECONNECT = "auto_reconnect"
         private const val KEY_KNOWN_PHONES = "known_phones"
 
         /** 「连成功过的手机」最多记几台。 */

@@ -26,8 +26,7 @@ import io.github.gcbond.openhc.connection.DisplayArea
 import io.github.gcbond.openhc.connection.VideoClarity
 import io.github.gcbond.openhc.connection.withClarity
 import io.github.gcbond.openhc.core.common.identity.HostIdentity
-import io.github.gcbond.openhc.core.hisight.AccessUnit
-import io.github.gcbond.openhc.core.hisight.AccessUnitSink
+import io.github.gcbond.openhc.connection.ForwardingSink
 import io.github.gcbond.openhc.core.dmsdp.MirrorCommand
 import io.github.gcbond.openhc.core.hisight.HiSightInput
 import io.github.gcbond.openhc.core.nearby.BleAdvertisement
@@ -44,6 +43,7 @@ import io.github.gcbond.openhc.platform.bluetooth.BleBeacon
 import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
 import io.github.gcbond.openhc.platform.bluetooth.RfcommClient
 import io.github.gcbond.openhc.platform.bluetooth.RfcommServer
+import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.VideoDecoder
 import io.github.gcbond.openhc.platform.wifi.CarHotspot
@@ -184,11 +184,6 @@ class WirelessController(
     /** 手机已经经蓝牙连上无线（正在连、投屏中）：这时插线不算数（多半是在充电），无线照常用。 */
     val phoneOnWireless: Boolean get() = ReconnectPolicy.phoneOnWireless(state.value)
 
-    /** 自动回连排着下一次等待（两次等待之间）：前台服务的通知据此显示「正在等已配对的手机回连」。 */
-    @Volatile
-    var autoRetryPending: Boolean = false
-        private set
-
     private val hostListeners = CopyOnWriteArrayList<HostListener>()
     private val wirelessPrefs = WirelessPreferences(app)
     private val networkPrefs = WirelessNetworkPreferences(app)
@@ -213,7 +208,6 @@ class WirelessController(
     private var waitingForUi = false
     private var waitingForUiTask: Runnable? = null
     private var waitingForUiResumeWired = false
-    private var autoRetry: Runnable? = null
     private var lastWiredActive = false
 
     /**
@@ -260,7 +254,6 @@ class WirelessController(
     fun start() = post {
         if (attempt != null) return@post
         cancelWaitingForUi()
-        cancelAutoRetry()
         begin(Kind.MANUAL, dial = manualDialTarget())
     }
 
@@ -351,7 +344,6 @@ class WirelessController(
     fun onWiredOnlyChanged() = post {
         cancelWaitingForUi()
         syncBluetoothReceiver()
-        cancelAutoRetry()
         if (!wirelessPrefs.wiredOnly) {
             refreshIdleStatus("关掉了只用数据线连接")
             return@post
@@ -403,7 +395,6 @@ class WirelessController(
             block(WirelessNotice.TrustStoreUnavailable(e.message ?: e.javaClass.simpleName))
             return@post
         }
-        cancelAutoRetry()
         begin(Kind.MANUAL)
     }
 
@@ -454,18 +445,9 @@ class WirelessController(
     /** 前台服务起不来。自动进入的等待安静放弃，等界面回到前台再试。 */
     fun onServiceStartFailed(message: String) = post {
         wantsForeground = false
-        // 两次等待之间、或自动进入的等待：都是自动回连这边的，安静放弃。
-        val automatic = autoRetry != null || state.value.autoReconnect
-        cancelAutoRetry()
         val current = attempt
         if (current == null) {
-            if (automatic) setAutoHold(AutoHold.FOREGROUND_UNAVAILABLE) else block(WirelessNotice.StartFailed(message))
-        } else if (current.kind == Kind.AUTO) {
-            Log.w(TAG, "前台服务起不来（$message），放弃这次等待，界面回到前台时再试")
-            current.stopReason = StopReason.SERVICE_GONE
-            current.causes.onUserStop()
-            apply(WirelessSignal.StopRequested)
-            teardown(current)
+            if (state.value.autoReconnect) setAutoHold(AutoHold.FOREGROUND_UNAVAILABLE) else block(WirelessNotice.StartFailed(message))
         } else {
             current.causes.onFailure(message)
             apply(WirelessSignal.StopRequested)
@@ -478,7 +460,6 @@ class WirelessController(
         if (!wantsForeground) return@post
         Log.w(TAG, "前台服务被系统结束，停止无线连接")
         wantsForeground = false
-        cancelAutoRetry()
         val current = attempt ?: return@post
         apply(WirelessSignal.StopRequested)
         current.stopReason = StopReason.SERVICE_GONE
@@ -489,7 +470,7 @@ class WirelessController(
     // ---------------------------------------------------------------- 开始
 
     /**
-     * 开一次连接。[kind] 是 [Kind.AUTO]（自动进入的等待）时开始不了只记日志、界面上一行说明（[AutoHold]），不报错。
+     * 开一次连接。车机主动回连（[Kind.RECONNECT]）开始不了只记日志、界面上一行说明（[AutoHold]），不报错。
      */
     private fun begin(
         kind: Kind,
@@ -547,14 +528,14 @@ class WirelessController(
             return blocked(kind, WirelessNotice.TrustStoreUnavailable(e.message ?: e.javaClass.simpleName), AutoHold.START_FAILED)
         }
         if (kind != Kind.MANUAL && trustStore.peerCount == 0) {
-            return blocked(kind, WirelessNotice.StartFailed("没有配对过的手机"), AutoHold.NO_PAIRED_PHONE)
+            return blocked(kind, WirelessNotice.StartFailed(app.getString(R.string.wireless_notice_no_paired_phone)), AutoHold.NO_PAIRED_PHONE)
         }
         val fullScreen = settings.fullScreen
         val mirror = settings.phoneMirrorEnabled
         val display = try {
             DisplayArea.forConnection(app, settings, fullScreen, mirror)
         } catch (e: IllegalArgumentException) {
-            return blocked(kind, WirelessNotice.StartFailed("屏幕参数不对：${e.message}"), AutoHold.START_FAILED)
+            return blocked(kind, WirelessNotice.StartFailed(app.getString(R.string.notice_display_params_invalid, e.message ?: "")), AutoHold.START_FAILED)
         }
         DisplayArea.activeFullScreen = fullScreen
         DisplayArea.declaredWidth = display.width
@@ -564,9 +545,6 @@ class WirelessController(
         val audio = AudioPreferences(app).toSettings()
         val mic = AudioPreferences(app).micSettings(MicPermission.granted(app))
         val beacon = if (kind == Kind.RECONNECT) null else beaconPlan(kind, adapter)
-        if (kind == Kind.AUTO && beacon == null) {
-            return blocked(kind, WirelessNotice.StartFailed("发不了 BLE 广播"), AutoHold.ADVERTISING_UNSUPPORTED)
-        }
         val config = try {
             WirelessReceiverConfig(
                 identity = identity,
@@ -586,17 +564,16 @@ class WirelessController(
                 independentLayout = settings.independentLayout,
             )
         } catch (e: IllegalArgumentException) {
-            return blocked(kind, WirelessNotice.StartFailed("配置不合法：${e.message}"), AutoHold.START_FAILED)
+            return blocked(kind, WirelessNotice.StartFailed(app.getString(R.string.notice_config_invalid, e.message ?: "")), AutoHold.START_FAILED)
         }
         if (!requestForeground()) {
-            return blocked(kind, WirelessNotice.StartFailed(FOREGROUND_FAILED), AutoHold.FOREGROUND_UNAVAILABLE)
+            return blocked(kind, WirelessNotice.StartFailed(app.getString(R.string.wireless_notice_foreground_failed)), AutoHold.FOREGROUND_UNAVAILABLE)
         }
 
         val carHotspot = wirelessPrefs.carHotspotSettings()
         if (wirelessPrefs.carHotspot && carHotspot == null) {
-            return blocked(kind, WirelessNotice.StartFailed(CAR_HOTSPOT_MISSING), AutoHold.START_FAILED)
+            return blocked(kind, WirelessNotice.StartFailed(app.getString(R.string.wireless_notice_car_hotspot_missing)), AutoHold.START_FAILED)
         }
-        cancelAutoRetry()
         val directGroup = carHotspot == null && wirelessPrefs.usesWifiDirect
         // 和其他「下次连接生效」的设置一样，开始时读定。
         val carHotspotAutoOpen = carHotspot != null && CarHotspotAutoPreferences(app).enabled
@@ -611,7 +588,7 @@ class WirelessController(
         inputTarget = current
         Log.i(
             TAG,
-            "第 ${current.id} 次无线连接（${when (kind) { Kind.AUTO -> "等已配对的手机回连"; Kind.RECONNECT -> "车机主动回连"; Kind.MANUAL -> "用户开始" }}）：" +
+            "第 ${current.id} 次无线连接（${if (kind == Kind.RECONNECT) "车机主动回连" else "用户开始"}）：" +
                 "蓝牙地址来源 ${bluetooth.source}，deviceId ${config.deviceId.take(4)}…，" +
                 "画布 ${display.width}x${display.height}@${display.fps} dpi ${display.dpi}（界面大小 ${settings.uiScalePercent}%），系统 ${Build.VERSION.SDK_INT}，$wifi，" +
                 "已配对手机 ${trustStore.peerCount} 台，声音 ${audio ?: "关"}，手机加入的网络 ${when { carHotspot != null -> "车机自带热点（$carHotspot${if (carHotspotAutoOpen) "，自动打开" else ""}）"; directGroup -> "WiFi 直连组"; else -> "本地热点" }}，" +
@@ -620,7 +597,7 @@ class WirelessController(
         )
         Log.i(TAG, "第 ${current.id} 次无线连接的清晰度：${clarity.key}，声明码率 ${VideoClarity.describe(config.display.bitrate)}")
         setAutoHold(null)
-        apply(WirelessSignal.AttemptStarted(current.id, addressMismatch, autoReconnect = kind == Kind.AUTO, direct = directGroup))
+        apply(WirelessSignal.AttemptStarted(current.id, addressMismatch, direct = directGroup))
         current.runner.start()
         watchTermination(current)
     }
@@ -647,7 +624,7 @@ class WirelessController(
     /** 开始不了：用户开始的显示原因；自动进入的只记日志、界面上一行说明。 */
     private fun blocked(kind: Kind, notice: WirelessNotice, hold: AutoHold) {
         if (kind == Kind.MANUAL) return block(notice)
-        Log.i(TAG, "自动回连这次不进入等待：$hold（$notice）")
+        Log.i(TAG, "车机主动回连这次不能开始：$hold（$notice）")
         setAutoHold(hold)
         releaseForeground()
     }
@@ -661,7 +638,7 @@ class WirelessController(
         if (kind == Kind.RECONNECT) return null
         val missing = WirelessPermissions.advertise(Build.VERSION.SDK_INT).filterNot { granted(it) }
         if (missing.isNotEmpty()) {
-            Log.i(TAG, "没有蓝牙广播权限，这次不发广播（${if (kind == Kind.AUTO) "不进入等待" else "只能扫码"}）")
+            Log.i(TAG, "没有蓝牙广播权限，这次不发广播（只能扫码）")
             return null
         }
         val support = BleBeacon.support(adapter)
@@ -789,7 +766,6 @@ class WirelessController(
             Log.i(TAG, "${if (adapter == null) "车机没有蓝牙" else "读不到这台手机的蓝牙名"}，不拨（$why）")
             return giveUp()
         }
-        cancelAutoRetry()
         val target = ReconnectTarget(address, name)
         if (!surfaceUi(why)) {
             Log.i(TAG, "车机主动拨手机（${MacText.mask(address)}）：$why")
@@ -926,13 +902,6 @@ class WirelessController(
         )
     }
 
-    private fun cancelAutoRetry() {
-        val retry = autoRetry ?: return
-        handler.removeCallbacks(retry)
-        autoRetry = null
-        autoRetryPending = false
-    }
-
     private fun setAutoHold(hold: AutoHold?) {
         apply(WirelessSignal.AutoHoldChanged(hold))
     }
@@ -942,8 +911,8 @@ class WirelessController(
 
     /** 让出还在等手机的无线连接：默认只让自动进入的等回连，[anyKind] 时扫码等待、车机在拨也让；让了返回 true。 */
     private fun yieldWaiting(why: String, anyKind: Boolean = false): Boolean {
+        if (!anyKind) return false
         val current = attempt ?: return false
-        if (!anyKind && current.kind != Kind.AUTO) return false
         if (!isWaiting(current)) return false
         Log.i(TAG, "$why，停止第 ${current.id} 次无线连接（${current.kind}，手机还没连上），让给有线")
         current.stopReason = StopReason.YIELD
@@ -966,9 +935,6 @@ class WirelessController(
         /** 用户点了开始（或清除配对记录后重新开始）。 */
         MANUAL,
 
-        /** 自动进入的「等已配对的手机回连」。 */
-        AUTO,
-
         /** 车机主动回连：车机去拨已配对的手机（手机蓝牙连上车机时、或调试入口），不发广播、不出二维码。 */
         RECONNECT,
     }
@@ -985,9 +951,6 @@ class WirelessController(
 
         /** 让给有线。 */
         YIELD,
-
-        /** 按新设置重开等待。 */
-        RESTART,
 
         /** 关掉了自动回连。 */
         AUTO_OFF,
@@ -1025,7 +988,6 @@ class WirelessController(
         var phoneAddress: String? = reconnect?.address
 
         val sink = ForwardingSink()
-        val startedAt = SystemClock.elapsedRealtime()
 
         /** 仅调试构建的试验：这次连接期间拿着的 WiFi 低延迟锁（[DebugOverrides.holdWifiLowLatency]），收尾时放掉。 */
         var wifiLock: AutoCloseable? = null
@@ -1149,19 +1111,6 @@ class WirelessController(
         }
     }
 
-    /** 视频回调的转接：解码器要等协商出参数才建，建好前到的帧丢掉（第一帧总在 PLAY 之后）。 */
-    private class ForwardingSink : AccessUnitSink {
-        @Volatile
-        var target: AccessUnitSink? = null
-
-        override fun onAccessUnit(unit: AccessUnit) {
-            target?.onAccessUnit(unit)
-        }
-
-        override fun onVideoSuppressed() {
-            target?.onVideoSuppressed()
-        }
-    }
 
     /** 会话事件（TCP 段与认证），在协议线程上。 */
     private fun onProtocolEvent(current: Attempt, event: SessionEvent) {
@@ -1400,7 +1349,8 @@ class WirelessController(
         // 回控刚就绪：清一次本地触摸状态，就绪前按下的手指不会接着发 MOVE。
         if (after.inputReady && !before.inputReady) mutableTouchResets.update { it + 1 }
         if (after.phase != before.phase || after.step != before.step) {
-            Log.i(TAG, "状态 ${before.phase}/${before.step} → ${after.phase}/${after.step}")
+            val attemptId = attempt?.let { "第 ${it.id} 次无线连接 " }.orEmpty()
+            Log.i(TAG, "${attemptId}状态 ${before.phase}/${before.step} → ${after.phase}/${after.step}")
             notifyHost()
         }
     }
@@ -1460,9 +1410,6 @@ class WirelessController(
     }
 
     private companion object {
-        /** 选了车机自带热点却没填名称密码。 */
-        const val CAR_HOTSPOT_MISSING = "无线方式选了「车机自带热点」，但还没在设置里填热点名和密码"
-
         /** 同一台手机两次车机主动回连之间至少隔这么久。 */
         const val RECONNECT_COOLDOWN_MS = 60_000L
 
@@ -1480,6 +1427,5 @@ class WirelessController(
         /** 广播序列号的取值个数（1 字节）。 */
         const val SEQUENCE_RANGE = 256
         const val WATCH_SLICE_MS = 60_000L
-        const val FOREGROUND_FAILED = "前台服务启动失败"
     }
 }

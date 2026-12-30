@@ -79,32 +79,6 @@ internal object ParameterText {
     /** 不认识的参数记说明时，值最多留这么多字符。 */
     private const val UNKNOWN_VALUE_SHOWN = 80
 
-    /**
-     * 分号分隔的 `名字 整数` 列表（末尾分号可有可无）；整数是 0..2^31-1 的十进制。
-     * [lenient] 里的名字是对端回显、本端不使用的字段：值不合规或重复时跳过，不让整段解析失败。
-     */
-    fun integerFields(value: String, known: Set<String>, lenient: Set<String> = emptySet()): Map<String, Int> {
-        val parts = value.split(";").toMutableList()
-        if (parts.last().isEmpty()) parts.removeAt(parts.size - 1)
-        val result = LinkedHashMap<String, Int>()
-        for (part in parts) {
-            val tokens = trimSpaceTab(part).split(' ', '\t').filter { it.isNotEmpty() }
-            val name = tokens.firstOrNull()
-            if (name != null && name in lenient) {
-                val number = if (tokens.size == 2) RtspParser.decimal(tokens[1], 10) else -1L
-                if (number in 0..Int.MAX_VALUE.toLong() && name !in result) result[name] = number.toInt()
-                continue
-            }
-            if (tokens.size != 2 || tokens[0] !in known || tokens[0] in result) {
-                throw MalformedMessageException("参数子字段未知、重复或格式错误")
-            }
-            val number = RtspParser.decimal(tokens[1], 10)
-            if (number < 0 || number > Int.MAX_VALUE) throw MalformedMessageException("参数子字段不是有效的非负整数")
-            result[tokens[0]] = number.toInt()
-        }
-        return result
-    }
-
     fun trimSpaceTab(s: String): String {
         var from = 0
         var to = s.length

@@ -228,6 +228,75 @@ class Ntb16Test {
         assertEquals(0, delivered)
     }
 
+    /** 多 NDP16 链上交给 sink 的偏移与长度必须逐个精确，返回计数等于交出的个数。 */
+    @Test
+    fun parseDeliversExactOffsetsAndLengthsAcrossNdpChain() {
+        val a = pattern(20, 1)
+        val b = pattern(30, 2)
+        val ntb = NtbBuilder(160)
+            .firstNdp(100).ndp(100, listOf(16 to a.size), next = 120)
+            .ndp(120, listOf(40 to b.size))
+            .datagram(16, a).datagram(40, b).bytes
+        val ranges = ArrayList<Pair<Int, Int>>()
+        val payloads = ArrayList<ByteArray>()
+        val count = Ntb16.parse(ntb, 0, ntb.size) { buf, off, len ->
+            ranges += off to len
+            payloads += buf.copyOfRange(off, off + len)
+        }
+        assertEquals(2, count)
+        assertEquals(listOf(16 to 20, 40 to 30), ranges)
+        assertContentEquals(a, payloads[0])
+        assertContentEquals(b, payloads[1])
+    }
+
+    /** 非零块起点时，交给 sink 的偏移同样加上起点，长度与内容不变。 */
+    @Test
+    fun parseOffsetsIncludeBlockBase() {
+        val frame = pattern(64, 3)
+        val ntb = Ntb16.frame(frame, 0, frame.size, layout, sequence = 0, zlpPacketSize = 512)
+        val buffer = ByteArray(7 + ntb.size + 5) { 0x77 }
+        System.arraycopy(ntb, 0, buffer, 7, ntb.size)
+        val ranges = ArrayList<Pair<Int, Int>>()
+        val payloads = ArrayList<ByteArray>()
+        assertEquals(1, Ntb16.parse(buffer, 7, ntb.size + 5) { buf, off, len ->
+            ranges += off to len
+            payloads += buf.copyOfRange(off, off + len)
+        })
+        assertEquals(listOf(7 + layout.datagramOffset to frame.size), ranges)
+        assertContentEquals(frame, payloads.single())
+    }
+
+    /** 线程内复用暂存区：先解析超过初始容量的多数据报块，再解析小/畸形块，不能带出上一轮残留。 */
+    @Test
+    fun parseReusesThreadScratchWithoutStaleDatagrams() {
+        val many = (0 until 20).map { pattern(60, start = it * 7) }
+        val entries = many.indices.map { (128 + it * 64) to 60 }
+        val blockSize = 128 + many.size * 64
+        val builder = NtbBuilder(blockSize).firstNdp(12).ndp(12, entries)
+        many.forEachIndexed { i, bytes -> builder.datagram(128 + i * 64, bytes) }
+        val big = builder.bytes
+
+        val first = ArrayList<ByteArray>()
+        assertEquals(20, Ntb16.parse(big, 0, big.size) { buf, off, len -> first += buf.copyOfRange(off, off + len) })
+        assertEquals(many.size, first.size)
+        many.forEachIndexed { i, expected -> assertContentEquals(expected, first[i], "大数据报块第 $i 个") }
+
+        val smallPayload = pattern(14, 9)
+        val small = NtbBuilder(100).firstNdp(12).ndp(12, listOf(32 to smallPayload.size))
+            .datagram(32, smallPayload).bytes
+        val second = ArrayList<ByteArray>()
+        assertEquals(1, Ntb16.parse(small, 0, small.size) { buf, off, len -> second += buf.copyOfRange(off, off + len) })
+        assertEquals(1, second.size)
+        assertContentEquals(smallPayload, second.single())
+
+        val corrupt = small.copyOf().also { it.putU16le(8, it.size + 4) }
+        var delivered = 0
+        assertFailsWith<MalformedMessageException> {
+            Ntb16.parse(corrupt, 0, corrupt.size) { _, _, _ -> delivered++ }
+        }
+        assertEquals(0, delivered, "校验失败时不交出上一轮残留")
+    }
+
     @Test
     fun rejectsDatagramsTooShortForEthernetWhenFraming() {
         assertFailsWith<IllegalArgumentException> { Ntb16.frameInPlace(ByteArray(100), layout, 13, 0, 512) }

@@ -25,6 +25,8 @@ object DeviceId {
 
     private val UNAVAILABLE_ADDRESS = byteArrayOf(2, 0, 0, 0, 0, 0)
 
+    private val sha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+
     /**
      * 由身份资产和车机蓝牙地址文本算出 64 位大写十六进制的设备 ID。
      *
@@ -51,6 +53,7 @@ object DeviceId {
         require(bluetoothAddress.size == BluetoothAddress.SIZE) { "蓝牙地址应为 ${BluetoothAddress.SIZE} 字节" }
         val forHash = if (bluetoothAddress.contentEquals(UNAVAILABLE_ADDRESS)) ByteArray(BluetoothAddress.SIZE) else bluetoothAddress
         val text = (modelId + byteArrayOf(subModelId.toByte()) + forHash).toHex(upperCase = true)
-        return MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        val digest = sha256.get()!!.also { it.reset() }
+        return digest.digest(text.toByteArray(Charsets.UTF_8))
     }
 }

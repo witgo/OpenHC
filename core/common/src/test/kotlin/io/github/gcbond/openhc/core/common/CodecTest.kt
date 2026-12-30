@@ -78,6 +78,29 @@ class CodecTest {
         assertFailsWith<IllegalArgumentException> { ByteWriter().u32Le(0x1_0000_0000L) }
     }
 
+    /** u32 大端/小端在全边界值上的字节顺序；越界值时不动已写内容。 */
+    @Test
+    fun writerU32EndiannessBoundaries() {
+        assertEquals("0000000000000000", ByteWriter().u32Be(0).u32Le(0).toByteArray().toHex())
+        assertEquals("ffffffffffffffff", ByteWriter().u32Be(0xFFFF_FFFFL).u32Le(0xFFFF_FFFFL).toByteArray().toHex())
+        assertEquals(
+            "0102030404030201",
+            ByteWriter().u32Be(0x0102_0304L).u32Le(0x0102_0304L).toByteArray().toHex(),
+        )
+        assertEquals(
+            "8000000101000080",
+            ByteWriter().u32Be(0x8000_0001L).u32Le(0x8000_0001L).toByteArray().toHex(),
+        )
+        assertFailsWith<IllegalArgumentException> { ByteWriter().u32Be(0x1_0000_0000L) }
+        assertFailsWith<IllegalArgumentException> { ByteWriter().u32Be(-1) }
+        assertFailsWith<IllegalArgumentException> { ByteWriter().u32Le(-1) }
+
+        val writer = ByteWriter().u32Be(1)
+        assertFailsWith<IllegalArgumentException> { writer.u32Be(0x1_0000_0000L) }
+        assertFailsWith<IllegalArgumentException> { writer.u32Le(-1) }
+        assertEquals("00000001", writer.toByteArray().toHex(), "越界失败不能改变已写内容")
+    }
+
     @Test
     fun writerBytesRangeChecksAvoidIntegerOverflowAndKeepContent() {
         val data = ByteArray(8) { it.toByte() }

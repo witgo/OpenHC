@@ -3,6 +3,9 @@ package io.github.gcbond.openhc.core.common.identity
 import io.github.gcbond.openhc.core.common.hexToBytes
 import io.github.gcbond.openhc.core.common.toHex
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -53,6 +56,49 @@ class DeviceIdTest {
         assertNotEquals(id1Unavailable, DeviceId.hex(host1, "03:00:00:00:00:00"))
         val raw = DeviceId.derive("abcdef".hexToBytes(), 1, BluetoothAddress.parse(BluetoothAddress.UNAVAILABLE))
         assertEquals(id1Unavailable, raw.toHex(upperCase = true))
+    }
+
+    /** 线程内复用 MessageDigest：连续交替调用和多线程并发调用都不能互相污染摘要状态。 */
+    @Test
+    fun repeatedAndConcurrentCallsKeepTheSameResults() {
+        data class Case(val host: HostIdentity, val address: String?, val rawAddress: ByteArray, val expected: String)
+
+        val cases = listOf(
+            Case(host1, "02:11:22:33:44:55", "021122334455".hexToBytes(), id1),
+            Case(host2, "0A:1B:2C:3D:4E:5F", "0a1b2c3d4e5f".hexToBytes(), id2),
+            Case(host1, null, ByteArray(6), id1Unavailable),
+            Case(host2, "0a:1b:2c:3d:4e:5f", "0a1b2c3d4e5f".hexToBytes(), id2),
+        )
+        // 同线程连续交替调用。
+        repeat(64) { round ->
+            for (case in cases) {
+                assertEquals(case.expected, DeviceId.hex(case.host, case.address), "第 $round 轮连续调用")
+                val derived = DeviceId.derive(case.host.modelId.hexToBytes(), case.host.subModelId.toInt(16), case.rawAddress)
+                assertEquals(case.expected, derived.toHex(upperCase = true), "第 $round 轮连续派生")
+            }
+        }
+
+        val threads = 8
+        val iterations = 200
+        val pool = Executors.newFixedThreadPool(threads)
+        val start = CountDownLatch(1)
+        try {
+            val futures = (0 until threads).map { t ->
+                pool.submit {
+                    start.await()
+                    repeat(iterations) { i ->
+                        val case = cases[(t + i) % cases.size]
+                        assertEquals(case.expected, DeviceId.hex(case.host, case.address), "线程 $t 第 $i 次")
+                        val derived = DeviceId.derive(case.host.modelId.hexToBytes(), case.host.subModelId.toInt(16), case.rawAddress)
+                        assertEquals(case.expected, derived.toHex(upperCase = true), "线程 $t 第 $i 次派生")
+                    }
+                }
+            }
+            start.countDown()
+            futures.forEach { it.get(20, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     @Test

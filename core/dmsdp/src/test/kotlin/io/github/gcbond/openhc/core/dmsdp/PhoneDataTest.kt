@@ -167,6 +167,27 @@ class PhoneDataTest {
         assertIs<DmsdpEvent.PhoneData>(session.feed(DmsdpChannel.PHONE_DATA, dataFrame(515, "{}"), 0).single())
     }
 
+    /** 复用同一个 Cipher：不同 IV 的多帧依次解开，中间夹一帧改坏的密文也不能污染后续帧。 */
+    @Test
+    fun reusesCipherAcrossDifferentIvsAndRecoversAfterTamperedFrame() {
+        val session = connected()
+        val first = dataFrame(515, "{\"ElapsedTime\":1}", iv = ByteArray(12) { (it + 1).toByte() })
+        val second = dataFrame(515, "{\"ElapsedTime\":99}", iv = ByteArray(12) { (it + 0x40).toByte() })
+            .also { it[it.size - 1] = (it[it.size - 1].toInt() xor 0xFF).toByte() }
+        val third = dataFrame(515, "{\"ElapsedTime\":3}", iv = ByteArray(12) { (it + 0x80).toByte() })
+
+        val events = session.feed(DmsdpChannel.PHONE_DATA, first + second + third, 0).events()
+        assertEquals(3, events.size)
+        val plainFirst = assertIs<DmsdpEvent.PhoneData>(events[0])
+        assertEquals(515, plainFirst.type)
+        assertContentEquals("{\"ElapsedTime\":1}".toByteArray(), plainFirst.json)
+        val note = assertIs<DmsdpEvent.PhoneDataNote>(events[1])
+        assertTrue("解不开" in note.message, note.message)
+        val plainThird = assertIs<DmsdpEvent.PhoneData>(events[2])
+        assertEquals(515, plainThird.type)
+        assertContentEquals("{\"ElapsedTime\":3}".toByteArray(), plainThird.json)
+    }
+
     @Test
     fun aBadHeaderClosesOnlyTheDataConnection() {
         val session = connected()

@@ -94,7 +94,5 @@ class ControlBasicsTest {
         assertEquals(emptyList(), ParameterText.lines(ascii("\r\n")))
         assertFailsWith<MalformedMessageException> { ParameterText.lines(ascii("a\r\n\r\nb\r\n")) }
         assertFailsWith<MalformedMessageException> { ParameterText.lines(ascii("a\u000b\r\n")) }
-        assertEquals(mapOf("codecs" to 1, "fps" to 30), ParameterText.integerFields("codecs 1; fps\t30;", setOf("codecs", "fps")))
-        assertFailsWith<MalformedMessageException> { ParameterText.integerFields("codecs 1;;fps 30", setOf("codecs", "fps")) }
     }
 }

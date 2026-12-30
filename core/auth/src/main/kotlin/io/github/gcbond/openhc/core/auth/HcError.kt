@@ -26,7 +26,7 @@ enum class HcError(val code: Int) {
     INNER_ERROR(2),
     STATE_ERROR(3),
     SERVICE_CONFIRM_ERROR(4),
-    UNKNOW_MESSAGE(5),
+    UNKNOWN_MESSAGE(5),
     NO_MESSAGE_TO_SEND(6),
     REPEATED_REFERENCE(7),
     NEED_DEPEND(8),

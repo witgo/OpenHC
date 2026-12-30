@@ -78,8 +78,6 @@ class AdbClient(
             if (offered || signed) Access.NOT_APPROVED else Access.FAILED
         } catch (e: IOException) {
             Access.FAILED
-        } catch (e: MalformedMessageException) {
-            Access.FAILED
         } catch (e: IllegalArgumentException) {
             Access.FAILED
         }

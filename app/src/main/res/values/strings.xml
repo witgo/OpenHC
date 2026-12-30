@@ -70,6 +70,13 @@
     <string name="notice_trust_unavailable">读不了配对记录：%1$s</string>
     <string name="notice_start_failed">无法开始：%1$s</string>
     <string name="notice_ended">上次连接结束：%1$s</string>
+    <string name="notice_display_params_invalid">屏幕参数不对：%1$s</string>
+    <string name="notice_port_unavailable">找不到能用的端口：%1$s</string>
+    <string name="notice_config_invalid">配置不合法：%1$s</string>
+    <string name="wireless_notice_no_paired_phone">没有配对过的手机</string>
+    <string name="wireless_notice_car_hotspot_missing">无线方式选了「车机自带热点」，但还没在设置里填热点名和密码</string>
+    <string name="wireless_notice_foreground_failed">前台服务启动失败</string>
+    <string name="wireless_notice_ble_advertise_failed">发不了 BLE 广播</string>
     <string name="vpn_dialog_missing">系统里没有 VPN 授权页</string>
 
     <!-- 结束原因 -->

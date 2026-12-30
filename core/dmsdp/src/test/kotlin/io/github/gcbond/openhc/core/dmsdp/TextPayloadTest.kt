@@ -3,6 +3,7 @@ package io.github.gcbond.openhc.core.dmsdp
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** 控制连接上的载荷是不是文字消息。数据都是合成的。 */
@@ -34,6 +35,30 @@ class TextPayloadTest {
         val only = bytes("DMSDP/1.0 200 OK")
         assertTrue(DmsdpMessage.looksLikeText(only))
         assertEquals("DMSDP/1.0 200 OK", DmsdpMessage.parse(only).startLine)
+    }
+
+    private fun message(headers: String = "", body: String = ""): DmsdpMessage =
+        DmsdpMessage.parse(bytes("SET_PARAMETER * DMSDP/1.0\r\n$headers\r\n$body"))
+
+    /** 共享触发字段解析：正文优先、名字不分大小写、正文没有时看头部；各会话的兼容入口委托到同一实现。 */
+    @Test
+    fun triggerMethodPrefersBodyFieldThenHeader() {
+        val body = message(body = "msdp_trigger_method: OPTIONS\r\n")
+        assertEquals("OPTIONS", dmsdpTriggerMethod(body))
+        assertEquals("OPTIONS", SpeakerSession.triggerMethod(body))
+        assertEquals("OPTIONS", MicSession.triggerMethod(body))
+        assertEquals("OPTIONS", VirtualModemSession.triggerMethod(body))
+
+        val mixed = message(body = "  MSDP_Trigger_Method :  TEARDOWN  \r\n")
+        assertEquals("TEARDOWN", dmsdpTriggerMethod(mixed))
+
+        val headerOnly = message("msdp_trigger_method: CLOSE\r\n")
+        assertEquals("CLOSE", dmsdpTriggerMethod(headerOnly))
+
+        val both = message("msdp_trigger_method: CLOSE\r\n", "msdp_trigger_method: OPTIONS\r\n")
+        assertEquals("OPTIONS", dmsdpTriggerMethod(both), "正文里有该字段时以正文为准")
+
+        assertNull(dmsdpTriggerMethod(message("CSeq: 1\r\n", "Simple: 1\r\n")))
     }
 
     /** 二进制块碰巧以大写字母开头、中间含空行：不当文字。 */

@@ -192,7 +192,7 @@ class RoundTripTest {
         assertEquals(1, sent.size, "只有对 PAKE 请求的应答，没有错误通知")
         // 授权增删等不支持的模块按解析失败处理；没有的类型号按未知消息处理
         assertEquals(HcError.BUILD_OBJECT_FAILED, firstError("{\"message\":35,\"payload\":{}}").second)
-        assertEquals(HcError.UNKNOW_MESSAGE, firstError("{\"message\":32833,\"payload\":{}}").second)
+        assertEquals(HcError.UNKNOWN_MESSAGE, firstError("{\"message\":32833,\"payload\":{}}").second)
         assertEquals(HcError.BUILD_OBJECT_FAILED, firstError("{\"message\":-1,\"payload\":{}}").second)
         assertEquals(HcError.BUILD_OBJECT_FAILED, firstError("{\"message\":1,\"payload\":\"x\"}").second)
     }

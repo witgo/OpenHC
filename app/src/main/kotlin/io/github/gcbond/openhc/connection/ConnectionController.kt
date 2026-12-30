@@ -25,6 +25,7 @@ import io.github.gcbond.openhc.core.session.SessionEvent
 import io.github.gcbond.openhc.core.session.SocketRunner
 import io.github.gcbond.openhc.core.session.VideoParameters
 import io.github.gcbond.openhc.input.MediaKeys
+import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.VideoDecoder
 import io.github.gcbond.openhc.platform.net.VpnConsent
@@ -331,7 +332,7 @@ class ConnectionController(context: Context) {
                 releaseStoppedHold()
                 connectionWanted = true
                 if (!requestForeground()) {
-                    block(Notice.StartFailed(FOREGROUND_FAILED))
+                    block(Notice.StartFailed(app.getString(R.string.wireless_notice_foreground_failed)))
                     return
                 }
                 apply(ConnectionSignal.ReplugWaiting(unplugged = gate.phoneAway))
@@ -370,7 +371,7 @@ class ConnectionController(context: Context) {
         val display = try {
             DisplayArea.forConnection(app, settings, fullScreen, mirror)
         } catch (e: IllegalArgumentException) {
-            return block(Notice.StartFailed("屏幕参数不对：${e.message}"))
+            return block(Notice.StartFailed(app.getString(R.string.notice_display_params_invalid, e.message ?: "")))
         }
         DisplayArea.activeFullScreen = fullScreen
         DisplayArea.declaredWidth = display.width
@@ -379,7 +380,7 @@ class ConnectionController(context: Context) {
         val port = try {
             pickControlPort()
         } catch (e: IOException) {
-            return block(Notice.StartFailed("找不到能用的端口：${e.message}"))
+            return block(Notice.StartFailed(app.getString(R.string.notice_port_unavailable, e.message ?: "")))
         }
         val audio = AudioPreferences(app).toSettings()
         val micGranted = MicPermission.granted(app)
@@ -404,9 +405,9 @@ class ConnectionController(context: Context) {
                 independentLayout = settings.independentLayout,
             )
         } catch (e: IllegalArgumentException) {
-            return block(Notice.StartFailed("配置不合法：${e.message}"))
+            return block(Notice.StartFailed(app.getString(R.string.notice_config_invalid, e.message ?: "")))
         }
-        if (!requestForeground()) return block(Notice.StartFailed(FOREGROUND_FAILED))
+        if (!requestForeground()) return block(Notice.StartFailed(app.getString(R.string.wireless_notice_foreground_failed)))
 
         val grace = UsbAutoConnectPolicy.permissionGraceMs(UsbAutoConnect.isEnabled(app), settings.usbAttachAccepted)
         val current = Attempt(++attemptCounter, identity, config, grace)
@@ -517,20 +518,6 @@ class ConnectionController(context: Context) {
 
         @Volatile
         var inputReady = false
-    }
-
-    /** 视频回调的转接：解码器要等协商出参数才建，建好前到的帧丢掉（第一帧总在 PLAY 之后）。 */
-    private class ForwardingSink : AccessUnitSink {
-        @Volatile
-        var target: AccessUnitSink? = null
-
-        override fun onAccessUnit(unit: AccessUnit) {
-            target?.onAccessUnit(unit)
-        }
-
-        override fun onVideoSuppressed() {
-            target?.onVideoSuppressed()
-        }
     }
 
     /** 会话事件，在协议线程上。 */
@@ -894,7 +881,8 @@ class ConnectionController(context: Context) {
         // 回控刚就绪：清一次本地触摸状态，就绪前按下的手指不会接着发 MOVE。
         if (after.inputReady && !before.inputReady) mutableTouchResets.update { it + 1 }
         if (after.phase != before.phase || after.step != before.step) {
-            Log.i(TAG, "状态 ${before.phase}/${before.step} → ${after.phase}/${after.step}")
+            val attemptId = attempt?.let { "第 ${it.id} 次连接 " }.orEmpty()
+            Log.i(TAG, "${attemptId}状态 ${before.phase}/${before.step} → ${after.phase}/${after.step}")
             notifyHost()
         }
     }
@@ -984,7 +972,6 @@ class ConnectionController(context: Context) {
         private const val GATE_POLL_MS = 500L
         private const val WATCH_SLICE_MS = 60_000L
 
-        private const val FOREGROUND_FAILED = "前台服务启动失败"
 
         private val PRESENT_MODES = setOf(PhoneUsbMode.NORMAL, PhoneUsbMode.USB_DEBUGGING, PhoneUsbMode.NCM)
     }

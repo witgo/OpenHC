@@ -124,10 +124,43 @@ object Ntb16 {
     fun parse(block: ByteArray, offset: Int, length: Int, sink: DatagramSink): Int {
         require(offset >= 0 && length >= 0 && offset + length <= block.size) { "范围非法" }
         val limit = checkedBlockLimit(block, offset, length)
-        val count = walk(block, offset, limit, null)
-        walk(block, offset, limit, sink)
-        return count
+        val pool = parseScratch.get()!!
+        val scratch = if (pool.isEmpty()) ParseScratch() else pool.removeAt(pool.size - 1)
+        try {
+            scratch.reset()
+            val count = walk(block, offset, limit, scratch)
+            // walk 返回的是记录到的数据报数，等于 scratch.count；逐个交给调用方。
+            for (i in 0 until count) sink.onDatagram(block, scratch.offsets[i], scratch.lengths[i])
+            return count
+        } finally {
+            // 回调里若重入 parse，会取用另一个暂存区；这里归还后外层数据不会互相覆盖。
+            pool.add(scratch)
+        }
     }
+
+    /** 线程内复用的暂存区：先一次遍历校验并记下每个数据报位置，校验完整后再逐个交出。 */
+    private class ParseScratch {
+        var offsets = IntArray(16)
+        var lengths = IntArray(16)
+        var count = 0
+
+        fun reset() {
+            count = 0
+        }
+
+        fun add(offset: Int, length: Int) {
+            if (count == offsets.size) {
+                val next = offsets.size * 2
+                offsets = offsets.copyOf(next)
+                lengths = lengths.copyOf(next)
+            }
+            offsets[count] = offset
+            lengths[count] = length
+            count++
+        }
+    }
+
+    private val parseScratch = ThreadLocal.withInitial { ArrayList<ParseScratch>() }
 
     /** 校验 NTH16，返回这块 NTB 的有效长度（相对 [offset]）。 */
     private fun checkedBlockLimit(block: ByteArray, offset: Int, length: Int): Int {
@@ -145,8 +178,8 @@ object Ntb16 {
         return blockLength
     }
 
-    /** 沿 NDP16 链走一遍。sink 为 null 时只校验并计数。偏移都相对 NTB 起点 [base]，不超过 [limit]。 */
-    private fun walk(block: ByteArray, base: Int, limit: Int, sink: DatagramSink?): Int {
+    /** 沿 NDP16 链走一遍，校验并把数据报位置记入 [scratch]。偏移都相对 NTB 起点 [base]，不超过 [limit]。 */
+    private fun walk(block: ByteArray, base: Int, limit: Int, scratch: ParseScratch): Int {
         var ndp = block.u16le(base + 10)
         var ndpCount = 0
         var datagrams = 0
@@ -176,7 +209,7 @@ object Ntb16 {
                 if (index < NTH16_LENGTH || index + length > limit) {
                     throw MalformedMessageException("数据报越界: 偏移 $index 长度 $length（块长 $limit）")
                 }
-                sink?.onDatagram(block, base + index, length)
+                scratch.add(base + index, length)
                 datagrams++
                 entry += NDP16_ENTRY_LENGTH
             }
