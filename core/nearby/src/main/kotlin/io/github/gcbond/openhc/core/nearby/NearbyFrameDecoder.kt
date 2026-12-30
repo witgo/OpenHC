@@ -78,9 +78,9 @@ internal class NearbyFrameDecoder(private val maxPayload: Int = DEFAULT_MAX_PAYL
         if (got != want) {
             throw MalformedMessageException("CRC 不符：帧内 %04x，算得 %04x".format(got, want))
         }
-        val frame = NearbyFrame(outerType.value, flag.value, flagValue, buf.copyOfRange(off, payloadEnd))
-        // 加密帧拿不到合格的种子就没法解密，同样按拆帧失败处理。
-        frame.seed
+        val frame = NearbyFrame.owned(outerType.value, flag.value, flagValue, buf.copyOfRange(off, payloadEnd))
+        // 加密帧拿不到合格的种子就没法解密，同样按拆帧失败处理（种子解析结果会缓存，后面解密不再重算）。
+        frame.seedView()
         buffer.consume(payloadEnd + CRC_SIZE - p)
         return frame
     }

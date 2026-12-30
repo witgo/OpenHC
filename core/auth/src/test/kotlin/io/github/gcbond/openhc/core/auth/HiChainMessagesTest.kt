@@ -73,6 +73,32 @@ class HiChainMessagesTest {
     }
 
     @Test
+    fun versionParsingHandlesVeryLongAndEdgeTokens() {
+        fun v(text: String) = KeyAgreementVersion.parse(text).toString()
+        assertEquals("4294967295.0.0", v("${"9".repeat(10_000)}.0.0"))
+        assertEquals("0.0.0", v("${"0".repeat(10_000)}.0.0"))
+        assertEquals("0.0.0", v("${"0".repeat(10_000)}"))
+        assertEquals("1.0.0", v("${"0".repeat(100)}1.0.0"))
+        // 前导零 + 20 位有效数字：12345678901234567890 的低 32 位是 3944680146。
+        assertEquals("3944680146.0.0", v("${"0".repeat(50)}12345678901234567890.0.0"))
+        // 20 位恰好 U64_MAX，以及超过 U64_MAX 的 20 位饱和。
+        assertEquals("4294967295.0.0", v("18446744073709551615.0.0"))
+        assertEquals("4294967295.0.0", v("18446744073709551616.0.0"))
+        // 正常取低 32 位。
+        assertEquals("0.0.0", v("4294967296.0.0"))
+        assertEquals("1.0.0", v("4294967297.0.0"))
+        // 负数按 64 位二补码取低 32 位。
+        assertEquals("4294967295.0.0", v("-1.0.0"))
+        assertEquals("4294967294.0.0", v("-2.0.0"))
+        assertEquals("0.0.0", v("-4294967296.0.0"))
+        // 空、空白、没有数字。
+        assertEquals("0.0.0", v(""))
+        assertEquals("0.0.0", v("   .\t. "))
+        assertEquals("0.0.0", v("abc.+.-"))
+        assertEquals("0.0.0", v("   "))
+    }
+
+    @Test
     fun requestParsersAcceptPeerFormats() {
         val pake = HiChainParse.pakeRequest(obj("{\"version\":{\"currentVersion\":\"1.0.0\",\"minVersion\":\"1.0.0\"},\"support256mod\":true,\"operationCode\":1}"))
         assertEquals(1, pake.operationCode)

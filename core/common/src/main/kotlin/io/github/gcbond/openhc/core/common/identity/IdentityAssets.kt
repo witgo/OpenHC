@@ -101,7 +101,8 @@ class IdentityAssets(
             val root = try {
                 Json.parseToJsonElement(json)
             } catch (e: Exception) {
-                throw IllegalArgumentException("身份资产不是合法 JSON", e)
+                // 不挂解析库异常作为 cause：它的消息可能带原始 JSON（含 nearbyKeys），不能进日志堆栈。
+                throw IllegalArgumentException("身份资产不是合法 JSON")
             }
             val obj = root.asObject("根节点")
             val format = (obj["format"] as? JsonPrimitive)?.intOrNull
@@ -147,7 +148,8 @@ class IdentityAssets(
             return try {
                 Base64.decode(text)
             } catch (e: IllegalArgumentException) {
-                throw IllegalArgumentException("$key 不是合法 Base64", e)
+                // 不带 cause，避免把密钥原文带进日志堆栈。
+                throw IllegalArgumentException("$key 不是合法 Base64")
             }
         }
     }

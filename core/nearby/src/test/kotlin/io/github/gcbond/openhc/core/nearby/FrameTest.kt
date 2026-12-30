@@ -9,7 +9,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNotSame
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /** 控制帧的组帧与流式拆帧。 */
@@ -74,6 +76,56 @@ class FrameTest {
         assertContentEquals(Vectors.SEED_D, req.seed)
         assertEquals(Vectors.PAYLOAD_AUTH_REQ, cipher.open(req).toHex())
         assertNull(decoder.next())
+    }
+
+    @Test
+    fun publicConstructorCopiesInputsAndPayloadViewIsInternal() {
+        val flagValue = encodeTlv(1, Vectors.SEED_A)
+        val payload = byteArrayOf(1, 2, 3)
+        val frame = NearbyFrame(4, 1, flagValue, payload)
+        payload[0] = 9
+        flagValue.fill(0)
+        assertContentEquals(byteArrayOf(1, 2, 3), frame.payload, "传入的载荷数组被修改不应影响帧")
+        assertContentEquals(Vectors.SEED_A, frame.seed, "传入的标志段数组被修改不应影响帧")
+        val view = frame.payloadView()
+        assertNotSame(payload, view)
+        view[1] = 8
+        assertContentEquals(byteArrayOf(1, 8, 3), frame.payloadView(), "payloadView 直接返回帧内数组")
+        val copy = frame.payload
+        copy[2] = 7
+        assertContentEquals(byteArrayOf(1, 8, 3), frame.payloadView(), "payload getter 返回副本")
+        val flagCopy = frame.flagValue
+        flagCopy.fill(0)
+        assertContentEquals(Vectors.SEED_A, frame.seed, "flagValue getter 返回副本")
+    }
+
+    @Test
+    fun ownedConstructorKeepsArraysAndSeedViewIsSharedCache() {
+        val flag = encodeTlv(1, Vectors.SEED_A)
+        val payload = byteArrayOf(1, 2, 3, 4)
+        val frame = NearbyFrame.owned(4, 1, flag, payload)
+        assertSame(payload, frame.payloadView(), "owned 不再复制载荷")
+        // 读取种子前修改传入的标志段数组：owned 没复制标志段，seedView 应看到新内容。
+        val seedB = Vectors.SEED_B.copyOf()
+        encodeTlv(1, seedB).copyInto(flag)
+        assertContentEquals(seedB, frame.seedView(), "owned 不复制标志段")
+        assertContentEquals(seedB, frame.seed)
+
+        val view1 = frame.seedView()
+        val view2 = frame.seedView()
+        assertNotNull(view1)
+        assertSame(view1, view2, "seedView 每次返回同一个缓存引用")
+        val copy1 = frame.seed!!
+        val copy2 = frame.seed!!
+        assertNotSame(view1, copy1)
+        assertNotSame(copy1, copy2)
+        copy1[0] = 0
+        assertContentEquals(seedB, frame.seedView(), "修改 seed 副本不影响缓存")
+        assertContentEquals(seedB, frame.seed)
+
+        val plain = NearbyFrame.plain(0, payload)
+        assertNull(plain.seed)
+        assertNull(plain.seedView())
     }
 
     @Test

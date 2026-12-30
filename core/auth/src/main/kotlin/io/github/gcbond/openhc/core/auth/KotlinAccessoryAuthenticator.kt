@@ -88,11 +88,21 @@ class KotlinAccessoryAuthenticator(
     @Throws(MalformedMessageException::class)
     override fun onMessage(message: String): List<AccessoryAction> {
         if (isFinished) return emptyList()
-        val root: JsonObject
-        val code: Int
-        try {
-            root = parseJsonObject(message, "认证消息")
-            code = root["message"].strictInt() ?: throw MalformedMessageException("认证消息缺少整数 message 字段")
+        val root = try {
+            parseJsonObject(message, "认证消息")
+        } catch (e: MalformedMessageException) {
+            finish()
+            throw e
+        }
+        return onParsedMessage(root)
+    }
+
+    /** 已经由调用方解析成 [JsonObject] 的消息：不再重复解析同一份 JSON。 */
+    @Throws(MalformedMessageException::class)
+    internal fun onParsedMessage(root: JsonObject): List<AccessoryAction> {
+        if (isFinished) return emptyList()
+        val code = try {
+            root["message"].strictInt() ?: throw MalformedMessageException("认证消息缺少整数 message 字段")
         } catch (e: MalformedMessageException) {
             finish()
             throw e
@@ -202,12 +212,11 @@ class KotlinAccessoryAuthenticator(
     }
 
     private fun checkMessageSupport(nav: Nav, parsed: Parsed) {
-        val stateOk = if (nav.modular == Modular.PAKE || nav.modular == Modular.STS) {
-            state == State.INIT || state == State.KEY_AGREEMENT ||
-                lastState == State.INIT || lastState == State.KEY_AGREEMENT
-        } else {
-            state == State.KEY_AGREEMENT || state == State.OPERATION ||
-                lastState == State.KEY_AGREEMENT || lastState == State.OPERATION
+        val stateOk = when (nav.modular) {
+            // PAKE 结束后进入 OPERATION（等待身份交换）；对端重发结束请求要能走到子协议缓存应答。
+            Modular.PAKE -> state == State.INIT || state == State.KEY_AGREEMENT || state == State.OPERATION
+            Modular.STS -> state == State.INIT || state == State.KEY_AGREEMENT
+            Modular.EXCHANGE, Modular.OTHER -> state == State.KEY_AGREEMENT || state == State.OPERATION
         }
         if (!stateOk) throw HcFailure(HcError.STATE_ERROR)
 
@@ -340,6 +349,9 @@ class KotlinAccessoryAuthenticator(
         isFinished = true
         pake?.wipe()
         sts?.wipe()
+        sessionKey?.let { java.util.Arrays.fill(it, 0) }
+        sessionKey = null
+        pin?.let { java.util.Arrays.fill(it, 0) }
     }
 
     /** 原库在这种情形下不回包（会崩溃）。 */

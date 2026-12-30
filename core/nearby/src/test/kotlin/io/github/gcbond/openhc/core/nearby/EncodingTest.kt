@@ -8,6 +8,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotSame
 
 /** EA 变长整数、TLV、CRC-16/ARC。 */
 class EncodingTest {
@@ -86,6 +87,34 @@ class EncodingTest {
         raw[0] = 9
         t.value[1] = 9
         assertContentEquals(byteArrayOf(1, 2, 3), t.value)
+    }
+
+    @Test
+    fun tlvParseAllValuesAreIndependentAndSlicingWorks() {
+        val raw = ByteWriter()
+            .tlv(5, byteArrayOf(1, 2))
+            .tlv(5, byteArrayOf(3, 4))
+            .tlv(5)
+            .toByteArray()
+        val items = Tlv.parseAll(raw)
+        assertEquals(listOf(5, 5, 5), items.map { it.tag })
+        assertEquals(listOf(2, 2, 0), items.map { it.length })
+        assertContentEquals(byteArrayOf(1, 2), items[0].value)
+        assertContentEquals(byteArrayOf(3, 4), items[1].value)
+        assertContentEquals(byteArrayOf(), items[2].value)
+        assertNotSame(items[0].valueView(), items[1].valueView(), "重复 tag 的每一项持有独立数组")
+        items[0].valueView()[0] = 9
+        assertContentEquals(byteArrayOf(9, 2), items[0].value)
+        assertContentEquals(byteArrayOf(3, 4), items[1].value, "改一项不能串改另一项")
+        assertContentEquals(byteArrayOf(1, 2), Tlv.parseAll(raw)[0].value, "不能反向修改原始输入")
+
+        // 带偏移的切片只解析指定范围。
+        val padded = byteArrayOf(0x55) + raw + byteArrayOf(0x66)
+        val sliced = Tlv.parseAll(padded, 1, raw.size)
+        assertEquals(listOf(5, 5, 5), sliced.map { it.tag })
+        assertEquals(listOf(2, 2, 0), sliced.map { it.length })
+        assertContentEquals(byteArrayOf(1, 2), sliced[0].value)
+        assertContentEquals(byteArrayOf(3, 4), sliced[1].value)
     }
 
     @Test

@@ -232,6 +232,50 @@ class HiCarAuthSessionTest {
         assertTrue(Regex("认证库消息：收到 0x[0-9A-F]{4}，回 0x[0-9A-F]{4}").matches(hiChainNote), hiChainNote)
     }
 
+    @Test
+    fun handshakeVersionIsSanitizedForDiagnosticsAndPhoneHandshake() {
+        fun check(version: String, expected: String) {
+            var seen: PhoneHandshake? = null
+            val s = session(InMemoryTrustStore(), "x", info = { seen = it; carInfo })
+            val body = "{\"deviceId\":\"${Synthetic.PHONE_ID}\",\"has_pin\":true,\"usb_connection\":true}"
+            val actions = s.feed(bytes(phoneEnvelope(1, body, version)))
+            val note = assertIs<HiCarAuthAction.Note>(actions.first()).text
+            assertTrue(note.contains("version=$expected"), "version=$version note=$note")
+            assertEquals(expected, seen!!.version, version)
+            assertFalse(
+                note.contains('\u0000') || note.contains('\n') || note.contains('\r') || note.contains('\t'),
+                "诊断不能带原始控制字符：$note",
+            )
+        }
+        check("X_0@00000000000000", "X_0@00000000000000")
+        check("1.0\u0000\n\r\t中", "1.0?????")
+        check("A".repeat(64), "A".repeat(64))
+        check("A".repeat(64) + "BC", "A".repeat(64) + "…")
+        check("B".repeat(63) + "\n" + "C".repeat(10), "B".repeat(63) + "?" + "…")
+    }
+
+    @Test
+    fun malformedHiChainJsonEndsSessionAndWipesAuthenticator() {
+        val store = InMemoryTrustStore()
+        var created: KotlinAccessoryAuthenticator? = null
+        val s = HiCarAuthSession(
+            HiCarAuthConfig(Synthetic.SERVICE, Synthetic.CAR_ID, env["version"]!!.jsonPrimitive.content, Synthetic.PIN),
+            AccessoryAuthenticatorFactory { config ->
+                KotlinAccessoryAuthenticator(config, store, SequenceRandom("bad-json")).also { created = it }
+            },
+            SecureRandom(),
+        ) { carInfo }
+        s.feed(bytes(handshake(true)))
+        val auth = created!!
+        val pinField = field(auth, "pin") as ByteArray
+        assertContentEquals(Synthetic.PIN.toByteArray(Charsets.US_ASCII), pinField)
+        assertFailsWith<MalformedMessageException> { s.feed(bytes(phoneEnvelope(3, "not json"))) }
+        assertTrue(s.isFinished)
+        assertTrue(auth.isFinished)
+        assertTrue(pinField.all { it.toInt() == 0 }, "坏 JSON 也应交给认证器结束并清零连接码")
+        assertEquals(emptyList(), s.feed(bytes(handshake(true))))
+    }
+
     /** 手机改走输码时把设备握手连发两遍（中间没有认证数据）：按新的一次重新应答，之后照常配对成功。 */
     @Test
     fun handshakeRepeatedBeforeAuthDataIsAnsweredAgain() {
@@ -375,5 +419,11 @@ class HiCarAuthSessionTest {
         assertContentEquals("012345".toByteArray(), "012345".toByteArray())
         assertEquals(6, PinCodes.random(SequenceRandom("pin")).length)
         assertEquals(JsonPrimitive("x").toString(), "\"x\"")
+    }
+
+    private fun field(target: Any, name: String): Any? {
+        val f = target.javaClass.getDeclaredField(name)
+        f.isAccessible = true
+        return f.get(target)
     }
 }

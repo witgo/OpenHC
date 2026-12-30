@@ -77,4 +77,35 @@ class CodecTest {
         assertFailsWith<IllegalArgumentException> { ByteWriter().u16Be(-1) }
         assertFailsWith<IllegalArgumentException> { ByteWriter().u32Le(0x1_0000_0000L) }
     }
+
+    @Test
+    fun writerBytesRangeChecksAvoidIntegerOverflowAndKeepContent() {
+        val data = ByteArray(8) { it.toByte() }
+        val writer = ByteWriter().bytes(byteArrayOf(1, 2, 3, 4))
+        val before = writer.toByteArray()
+        val badRanges = listOf(
+            Triple(10, Int.MAX_VALUE, "offset + length 溢出"),
+            Triple(Int.MAX_VALUE, 0, "offset 极大"),
+            Triple(Int.MIN_VALUE, 0, "offset 为负"),
+            Triple(-1, 1, "offset 为负且 length 为正"),
+            Triple(0, -1, "length 为负"),
+            Triple(5, 4, "offset + length 超过数据长度"),
+            Triple(9, 0, "offset 超过数据长度"),
+        )
+        for ((offset, length, label) in badRanges) {
+            val error = assertFailsWith<IllegalArgumentException>(label) { writer.bytes(data, offset, length) }
+            assertEquals("范围非法", error.message, label)
+            assertEquals(4, writer.size, "$label 不能改变已写长度")
+            assertContentEquals(before, writer.toByteArray(), "$label 不能破坏已写内容")
+        }
+        // 正好到边界的空片段与尾字节是合法的。
+        writer.bytes(data, 8, 0)
+        assertEquals(4, writer.size)
+        writer.bytes(data, 7, 1)
+        assertEquals(5, writer.size)
+        assertContentEquals(byteArrayOf(1, 2, 3, 4, 7), writer.toByteArray())
+        writer.bytes(data, 0, 8)
+        assertEquals(13, writer.size)
+        assertContentEquals(byteArrayOf(1, 2, 3, 4, 7, 0, 1, 2, 3, 4, 5, 6, 7), writer.toByteArray())
+    }
 }

@@ -50,7 +50,7 @@ class ByteWriter(initialCapacity: Int = 64) {
     fun ea(value: Int): ByteWriter = bytes(Ea.encode(value))
 
     fun bytes(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): ByteWriter {
-        require(offset >= 0 && length >= 0 && offset + length <= data.size) { "范围非法" }
+        require(offset >= 0 && length >= 0 && offset <= data.size - length) { "范围非法" }
         ensure(length)
         System.arraycopy(data, offset, buf, size, length)
         size += length
@@ -60,9 +60,11 @@ class ByteWriter(initialCapacity: Int = 64) {
     fun toByteArray(): ByteArray = buf.copyOf(size)
 
     private fun ensure(extra: Int) {
-        if (size + extra <= buf.size) return
+        if (extra < 0 || size > Int.MAX_VALUE - extra) throw IllegalArgumentException("写入长度溢出")
+        val needed = size + extra
+        if (needed <= buf.size) return
         var cap = buf.size
-        while (cap < size + extra) cap *= 2
+        while (cap < needed) cap = if (cap > Int.MAX_VALUE / 2) needed else cap * 2
         buf = buf.copyOf(cap)
     }
 }

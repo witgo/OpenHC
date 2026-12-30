@@ -96,14 +96,19 @@ internal class KeyAgreementVersion(val first: Long, val second: Long, val third:
                 negative = token[i] == '-'
                 i++
             }
+            val digitsStart = i
+            while (i < token.length && token[i] in '0'..'9') i++
+            if (i == digitsStart) return 0
+            var first = digitsStart
+            while (first < i && token[first] == '0') first++
+            val significant = i - first
+            if (significant == 0) return 0
+            // 超过 20 位十进制数字一定大于 U64_MAX；直接饱和，避免长数字串反复乘 10 造成 O(n²) 开销。
+            if (significant > 20) return 0xFFFF_FFFFL
             var value = BigInteger.ZERO
-            var digits = 0
-            while (i < token.length && token[i] in '0'..'9') {
-                value = value.multiply(BigInteger.TEN).add(BigInteger.valueOf((token[i] - '0').toLong()))
-                i++
-                digits++
+            for (j in first until i) {
+                value = value.multiply(BigInteger.TEN).add(BigInteger.valueOf((token[j] - '0').toLong()))
             }
-            if (digits == 0) return 0
             val unsigned = when {
                 value > U64_MAX -> U64_MAX
                 negative -> BigInteger.ONE.shiftLeft(64).subtract(value).and(U64_MAX)

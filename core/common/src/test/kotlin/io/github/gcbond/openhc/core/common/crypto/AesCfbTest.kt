@@ -1,6 +1,9 @@
 package io.github.gcbond.openhc.core.common.crypto
 
 import io.github.gcbond.openhc.core.common.hexToBytes
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -58,5 +61,55 @@ class AesCfbTest {
         assertFailsWith<IllegalArgumentException> { AesCfb.encrypt(ByteArray(32), iv, plain) }
         assertFailsWith<IllegalArgumentException> { AesCfb.decrypt(key, ByteArray(8), plain) }
         assertFailsWith<IllegalArgumentException> { AesCfb.decrypt(key, ByteArray(17), ByteArray(0)) }
+    }
+
+    @Test
+    fun repeatedCallsDoNotShareKeyOrIvState() {
+        val key2 = ByteArray(16) { (it * 7 + 3).toByte() }
+        val iv2 = ByteArray(16) { (it * 5 + 1).toByte() }
+        val plain2 = ByteArray(37) { (it * 11 + 9).toByte() }
+        val expected1 = AesCfb.encrypt(key, iv, plain)
+        val expected2 = AesCfb.encrypt(key2, iv2, plain2)
+        assertFalse(expected1.contentEquals(expected2))
+        repeat(5) {
+            assertContentEquals(expected1, AesCfb.encrypt(key, iv, plain), "第 ${it + 1} 轮第一组")
+            assertContentEquals(expected2, AesCfb.encrypt(key2, iv2, plain2), "第 ${it + 1} 轮第二组")
+            assertContentEquals(plain, AesCfb.decrypt(key, iv, expected1), "第 ${it + 1} 轮解密第一组")
+            assertContentEquals(plain2, AesCfb.decrypt(key2, iv2, expected2), "第 ${it + 1} 轮解密第二组")
+            assertEquals(0, AesCfb.encrypt(key, iv, ByteArray(0)).size)
+        }
+    }
+
+    @Test
+    fun concurrentEncryptDecryptMatchesSingleThread() {
+        val workers = 8
+        val rounds = 40
+        class Case(val key: ByteArray, val iv: ByteArray, val plain: ByteArray, val cipher: ByteArray)
+        val cases = (0 until workers).map { worker ->
+            (0 until rounds).map { round ->
+                val k = ByteArray(16) { i -> ((worker * 17 + round * 13 + i) and 0xFF).toByte() }
+                val ivBytes = ByteArray(16) { i -> ((worker * 31 + round * 7 + i + 1) and 0xFF).toByte() }
+                val p = ByteArray((round * 7 + worker) % 65) { i -> ((i * 13 + worker + round) and 0xFF).toByte() }
+                Case(k, ivBytes, p, AesCfb.encrypt(k, ivBytes, p))
+            }
+        }
+        val pool = Executors.newFixedThreadPool(workers)
+        val start = CountDownLatch(1)
+        try {
+            val futures = (0 until workers).map { worker ->
+                pool.submit {
+                    start.await()
+                    for ((round, case) in cases[worker].withIndex()) {
+                        val encrypted = AesCfb.encrypt(case.key, case.iv, case.plain)
+                        assertContentEquals(case.cipher, encrypted, "线程 $worker 第 $round 轮加密")
+                        assertContentEquals(case.plain, AesCfb.decrypt(case.key, case.iv, encrypted), "线程 $worker 第 $round 轮解密")
+                    }
+                }
+            }
+            start.countDown()
+            futures.forEach { it.get(30, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
     }
 }

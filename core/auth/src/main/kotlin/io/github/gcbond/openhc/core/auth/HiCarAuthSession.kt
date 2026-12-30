@@ -105,7 +105,7 @@ class HiCarAuthSession(
         val body = parseJsonObject(data, "设备握手")
         val hasPin = body.booleanField("has_pin")
         val usbConnection = body.booleanField("usb_connection")
-        val version = root.exactString("version")
+        val version = root.exactString("version")?.let(::sanitizeVersion)
         // 诊断只记这几个标志，不记 deviceId。
         val flags = "has_pin=$hasPin，usb_connection=$usbConnection，version=${version ?: "无"}"
         val previous = handshake
@@ -163,10 +163,22 @@ class HiCarAuthSession(
     private fun onHiChain(data: String): List<HiCarAuthAction> {
         val auth = authenticator ?: throw MalformedMessageException("设备握手之前收到认证数据")
         hiChainSeen = true
-        val received = messageCode(data)
+        // 只解析一次认证库消息：诊断消息码和认证器处理共用同一份解析结果。
+        val root = try {
+            parseJsonObject(data, "认证库消息")
+        } catch (e: MalformedMessageException) {
+            // 交认证器按原入口结束并清理密钥，再把同一个解析错误抛给上层。
+            try {
+                auth.onMessage(data)
+            } catch (_: MalformedMessageException) {
+            }
+            throw e
+        }
+        val received = codeText(root["message"].strictInt())
         val replies = ArrayList<String>(1)
         val actions = ArrayList<HiCarAuthAction>()
-        for (action in auth.onMessage(data)) {
+        val result = if (auth is KotlinAccessoryAuthenticator) auth.onParsedMessage(root) else auth.onMessage(data)
+        for (action in result) {
             when (action) {
                 is AccessoryAction.Send -> {
                     // 认证库消息先规整成紧凑 JSON 再放进 data。
@@ -191,11 +203,16 @@ class HiCarAuthSession(
         return actions
     }
 
-    /** 认证库消息的消息码（诊断用）；解析不了不在这里报错，交给认证器按原样处理。 */
-    private fun messageCode(text: String): String = try {
-        codeText(parseJsonObject(text, "认证库消息")["message"].strictInt())
-    } catch (e: MalformedMessageException) {
-        "无法解析的消息"
+    /** 对端给的 version 只用于诊断：把控制字符转成 '?' 并限长，避免刷屏/破坏日志行。 */
+    private fun sanitizeVersion(text: String): String {
+        val limit = minOf(text.length, MAX_VERSION_LENGTH)
+        val out = StringBuilder(limit + 1)
+        for (i in 0 until limit) {
+            val c = text[i]
+            out.append(if (c in ' '..'~') c else '?')
+        }
+        if (text.length > MAX_VERSION_LENGTH) out.append('…')
+        return out.toString()
     }
 
     private fun codeText(code: Int?): String =
@@ -221,6 +238,9 @@ class HiCarAuthSession(
 
         /** 一条认证连接上最多接受的设备握手次数（含重发）。 */
         const val MAX_HANDSHAKES = 3
+
+        /** 手机握手里的 version 只用于诊断，最多保留这么多字符。 */
+        private const val MAX_VERSION_LENGTH = 64
     }
 }
 

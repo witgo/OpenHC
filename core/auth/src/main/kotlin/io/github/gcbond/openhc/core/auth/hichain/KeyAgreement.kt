@@ -44,8 +44,12 @@ internal class ProtocolBase {
     var lastState = ProtocolState.INIT
         private set
 
+    /** 终态（超时、出错、完成）不能再接受任何协议请求，也不能回退。 */
+    val isTerminal: Boolean
+        get() = state == ProtocolState.TIMEOUT || state == ProtocolState.ERROR || state == ProtocolState.FINISH
+
     fun setState(next: ProtocolState) {
-        if (state == ProtocolState.TIMEOUT || state == ProtocolState.ERROR || state == ProtocolState.FINISH) return
+        if (isTerminal) return
         if (next.ordinal < state.ordinal) return
         if (state != next) {
             lastState = state
@@ -53,11 +57,11 @@ internal class ProtocolBase {
         }
     }
 
-    /** 服务端能否处理「开始」请求：首次，或已应答过一次（对端重发）。 */
-    fun canSendStartResponse() = state == ProtocolState.INIT || lastState == ProtocolState.INIT
+    /** 服务端能否处理「开始」请求：首次，或已应答过一次（对端重发，由子协议返回缓存应答）。 */
+    fun canSendStartResponse() = !isTerminal && (state == ProtocolState.INIT || state == ProtocolState.START_RESPONSE)
 
-    /** 服务端能否处理「结束」请求：已应答过开始请求。 */
-    fun canSendEndResponse() = state == ProtocolState.START_RESPONSE || lastState == ProtocolState.START_RESPONSE
+    /** 服务端能否处理「结束」请求：已应答过开始请求，且尚未进入终态。 */
+    fun canSendEndResponse() = !isTerminal && state == ProtocolState.START_RESPONSE
 }
 
 internal object KeyAgreementConst {
@@ -129,14 +133,18 @@ internal class PakeServer(
     private var hmacKey = ByteArray(0)
     var serviceKey = ByteArray(0)
         private set
+    private var cachedStartResponse: String? = null
+    private var cachedEndResponse: String? = null
 
     fun startResponse(request: PakeStartRequest): String {
+        // 对端重发开始请求：返回缓存应答（幂等）；非缓存的新请求在终态会被状态检查拒绝。
+        cachedStartResponse?.let { return it }
         if (!base.canSendStartResponse()) throw HcFailure(HcError.PROTOCOL_STATE_ERROR)
         if (!KeyAgreementVersion.isPeerSupported(request.current, request.minimum)) {
             base.setState(ProtocolState.ERROR)
             throw HcFailure(HcError.VERSION_UNSUPPORT)
         }
-        // 只在首次生成 salt、挑战和私有指数；对端重发请求时沿用，回出同一条应答。
+        // 只在首次生成 salt、挑战和私有指数；对端重发请求时沿用，回出同一条缓存应答，不重算模幂。
         if (base.state == ProtocolState.INIT) {
             salt = random.draw(KeyAgreementConst.SALT_LENGTH)
             selfChallenge = random.draw(KeyAgreementConst.CHALLENGE_LENGTH)
@@ -148,10 +156,13 @@ internal class PakeServer(
         val epk = Modp.modPow(generator, esk, KeyAgreementConst.PRIME_LENGTH)
         val text = HiChainBuild.pakeResponse(selfChallenge, salt, epk)
         base.setState(ProtocolState.START_RESPONSE)
+        cachedStartResponse = text
         return text
     }
 
     fun endResponse(request: PakeEndRequest): String {
+        // 对端重发结束请求：返回缓存应答（幂等），不再重算模幂；未成功过结束请求时没有缓存，按状态检查拒绝。
+        cachedEndResponse?.let { return it }
         if (!base.canSendEndResponse()) throw HcFailure(HcError.PROTOCOL_STATE_ERROR)
         peerChallenge = request.challenge
         if (!Modp.isValidPublicValue(request.epk, KeyAgreementConst.PRIME_LENGTH)) {
@@ -176,14 +187,22 @@ internal class PakeServer(
         serviceKey = Hkdf.sha256(sessionKey, salt, KeyAgreementConst.RETURN_KEY_INFO, keyLength)
         val proof = HmacSha256.mac(hmacKey, selfChallenge.padded16() + peerChallenge.padded16())
         base.setState(ProtocolState.FINISH)
-        return HiChainBuild.pakeServerConfirm(proof)
+        val text = HiChainBuild.pakeServerConfirm(proof)
+        cachedEndResponse = text
+        return text
     }
 
     fun wipe() {
+        Arrays.fill(pin, 0)
+        Arrays.fill(salt, 0)
+        Arrays.fill(selfChallenge, 0)
+        Arrays.fill(peerChallenge, 0)
         Arrays.fill(esk, 0)
         Arrays.fill(sessionKey, 0)
         Arrays.fill(hmacKey, 0)
         Arrays.fill(serviceKey, 0)
+        cachedStartResponse = null
+        cachedEndResponse = null
     }
 }
 
@@ -263,7 +282,7 @@ internal class StsServer(
     private var cachedEndResponse: String? = null
 
     fun startResponse(request: StsStartRequest): String {
-        // 对端重发开始请求：原样回上一次的应答，不重新计算。
+        // 对端重发开始请求：原样回上一次的缓存应答（幂等），不重新计算。
         cachedStartResponse?.let { return it }
         if (!base.canSendStartResponse()) throw HcFailure(HcError.PROTOCOL_STATE_ERROR)
         if (!KeyAgreementVersion.isPeerSupported(request.current, request.minimum)) {
@@ -296,6 +315,7 @@ internal class StsServer(
     }
 
     fun endResponse(request: StsEndRequest): String {
+        // 对端重发结束请求：原样回上一次的缓存应答（幂等），不再重算。
         cachedEndResponse?.let { return it }
         if (!base.canSendEndResponse()) throw HcFailure(HcError.PROTOCOL_STATE_ERROR)
         val signature = decryptPayload(sessionKey, request.authData, myChallenge, KeyAgreementConst.STS_PLAIN_MAX) ?: run {
@@ -322,8 +342,15 @@ internal class StsServer(
 
     fun wipe() {
         Arrays.fill(selfEphemeralPrivate, 0)
+        Arrays.fill(selfEphemeralPublic, 0)
+        Arrays.fill(peerEphemeralPublic, 0)
+        Arrays.fill(peerChallenge, 0)
+        Arrays.fill(myChallenge, 0)
+        Arrays.fill(salt, 0)
         Arrays.fill(sessionKey, 0)
         Arrays.fill(serviceKey, 0)
+        cachedStartResponse = null
+        cachedEndResponse = null
     }
 
     private companion object {

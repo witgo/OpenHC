@@ -19,6 +19,7 @@ import javax.crypto.spec.SecretKeySpec
  */
 internal class NearbyFrameCipher(keys: NearbyKeyMaterial) {
     private val derivedRoot: ByteArray
+    private val mac: Mac
 
     init {
         val a = keys.constA
@@ -28,6 +29,8 @@ internal class NearbyFrameCipher(keys: NearbyKeyMaterial) {
         require(n >= MIN_KEY_MATERIAL) { "nearby 密钥材料每段至少 $MIN_KEY_MATERIAL 字节，实际 $n 字节" }
         val h1 = ByteArray(n) { i -> (a[(i + 3) % n].toInt() xor b[i].toInt()).toByte() }
         derivedRoot = ByteArray(n) { i -> (h1[(i - 5 + n) % n].toInt() xor root[i].toInt()).toByte() }
+        mac = Mac.getInstance(HMAC)
+        mac.init(SecretKeySpec(derivedRoot, HMAC))
         a.fill(0)
         b.fill(0)
         root.fill(0)
@@ -56,19 +59,22 @@ internal class NearbyFrameCipher(keys: NearbyKeyMaterial) {
     fun seal(outerType: Int, plain: ByteArray, seed: ByteArray): NearbyFrame =
         NearbyFrame.encrypted(outerType, encrypt(plain, seed), seed)
 
-    /** 取出帧的明文载荷：明文帧原样返回，加密帧用帧里的种子解密。 */
+    /**
+     * 取出帧的明文载荷：明文帧直接返回帧内数组视图（不复制，调用方不要修改或留到帧外使用）；
+     * 加密帧用缓存好的种子解析结果解密，返回新数组。
+     */
     fun open(frame: NearbyFrame): ByteArray {
-        val seed = frame.seed ?: return frame.payload
+        val seed = frame.seedView() ?: return frame.payloadView()
         return decrypt(frame.payloadView(), seed)
     }
 
     /** 只给测试核对推导结果用。 */
     internal fun derivedRootForTest(): ByteArray = derivedRoot.copyOf()
 
+    @Synchronized
     private fun frameKey(seed: ByteArray): ByteArray {
         require(seed.size == NearbyFrame.SEED_LENGTH) { "种子应为 ${NearbyFrame.SEED_LENGTH} 字节" }
-        val mac = Mac.getInstance(HMAC)
-        mac.init(SecretKeySpec(derivedRoot, HMAC))
+        mac.reset()
         return mac.doFinal(seed)
     }
 

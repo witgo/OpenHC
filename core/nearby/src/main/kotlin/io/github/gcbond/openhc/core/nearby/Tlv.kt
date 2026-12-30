@@ -8,8 +8,8 @@ import io.github.gcbond.openhc.core.common.MalformedMessageException
  * 控制帧里的 TLV：`EA(tag) EA(长度) 值`，长度为 0 时没有值（例如 `80 80`）。
  * 通道管理、资源层、消息层的载荷，以及帧的标志段，都用这一种 TLV。
  */
-internal class Tlv(val tag: Int, value: ByteArray) {
-    private val bytes = value.copyOf()
+internal class Tlv(val tag: Int, value: ByteArray, copy: Boolean = true) {
+    private val bytes = if (copy) value.copyOf() else value
 
     val value: ByteArray get() = bytes.copyOf()
     val length: Int get() = bytes.size
@@ -33,7 +33,8 @@ internal class Tlv(val tag: Int, value: ByteArray) {
                 if (len > reader.remaining) {
                     throw MalformedMessageException("TLV $tag 声明长度 $len，只剩 ${reader.remaining} 字节")
                 }
-                out.add(Tlv(tag, reader.bytes(len)))
+                // reader.bytes 已经是新数组，直接交给 Tlv 持有，不再复制第二次。
+                out.add(Tlv(tag, reader.bytes(len), copy = false))
             }
             return out
         }

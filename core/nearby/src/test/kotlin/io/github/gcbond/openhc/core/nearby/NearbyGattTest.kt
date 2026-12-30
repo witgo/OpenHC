@@ -128,6 +128,42 @@ class NearbyGattTest {
     }
 
     @Test
+    fun invalidPreparedWriteForAnotherCharacteristicKeepsPreviousState() {
+        // 特征 B 以非 0 偏移请求：拒绝且不破坏特征 A 已准备的数据。
+        val r1 = NearbyGattResponder(maxPreparedBytes = 4)
+        assertEquals(STATUS_SUCCESS, r1.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(1, 2, 3)).reply.status)
+        val badOffset = r1.writeCharacteristic(phone, NearbyGatt.SYNERGY_RECEIVE, true, 5, byteArrayOf(9))
+        assertEquals(STATUS_INVALID_OFFSET, badOffset.reply.status)
+        assertNull(badOffset.received)
+        val done1 = r1.executeWrite(phone, execute = true)
+        assertEquals(STATUS_SUCCESS, done1.reply.status)
+        assertEquals(NearbyGatt.EXCHANGE, done1.characteristic)
+        assertContentEquals(byteArrayOf(1, 2, 3), done1.received)
+        assertNull(r1.executeWrite(phone, execute = true).received, "执行后已清空")
+
+        // 特征 B 数据超过上限：拒绝且仍保留特征 A 的准备数据。
+        val r2 = NearbyGattResponder(maxPreparedBytes = 4)
+        assertEquals(STATUS_SUCCESS, r2.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(4, 5)).reply.status)
+        val tooLarge = r2.writeCharacteristic(phone, NearbyGatt.SYNERGY_RECEIVE, true, 0, byteArrayOf(1, 2, 3, 4, 5))
+        assertEquals(STATUS_PREPARE_QUEUE_FULL, tooLarge.reply.status)
+        assertNull(tooLarge.received)
+        val done2 = r2.executeWrite(phone, execute = true)
+        assertEquals(NearbyGatt.EXCHANGE, done2.characteristic)
+        assertContentEquals(byteArrayOf(4, 5), done2.received)
+
+        // 特征 B 偏移 0 且不超限：替换掉特征 A 的旧状态。
+        val r3 = NearbyGattResponder(maxPreparedBytes = 4)
+        assertEquals(STATUS_SUCCESS, r3.writeCharacteristic(phone, NearbyGatt.EXCHANGE, true, 0, byteArrayOf(1, 2)).reply.status)
+        val replace = r3.writeCharacteristic(phone, NearbyGatt.SYNERGY_RECEIVE, true, 0, byteArrayOf(7, 8, 9))
+        assertEquals(STATUS_SUCCESS, replace.reply.status)
+        assertContentEquals(byteArrayOf(7, 8, 9), replace.reply.value)
+        assertNull(replace.received)
+        val done3 = r3.executeWrite(phone, execute = true)
+        assertEquals(NearbyGatt.SYNERGY_RECEIVE, done3.characteristic)
+        assertContentEquals(byteArrayOf(7, 8, 9), done3.received)
+    }
+
+    @Test
     fun clientConfigIsPerClientWithLayoutDefaults() {
         val r = NearbyGattResponder()
         r.connected(phone)

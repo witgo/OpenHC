@@ -2,11 +2,15 @@ package io.github.gcbond.openhc.core.nearby
 
 import io.github.gcbond.openhc.core.common.identity.NearbyKeyMaterial
 import io.github.gcbond.openhc.core.common.toHex
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 
 /** AES-128-CFB 与帧载荷加密（密钥推导）。 */
 class CipherTest {
@@ -78,7 +82,57 @@ class CipherTest {
     fun openReturnsPlainPayloadAsIs() {
         val cipher = NearbyFrameCipher(Vectors.KEYS_16)
         val frame = NearbyFrame.plain(4, byteArrayOf(1, 2, 3))
-        assertContentEquals(byteArrayOf(1, 2, 3), cipher.open(frame))
+        val opened = cipher.open(frame)
+        assertContentEquals(byteArrayOf(1, 2, 3), opened)
+        assertSame(frame.payloadView(), opened, "明文帧直接返回帧内载荷视图，不复制")
+    }
+
+    @Test
+    fun openAndDecryptEncryptedFrameRoundTrip() {
+        val cipher = NearbyFrameCipher(Vectors.KEYS_16)
+        val plain = pattern(48)
+        val sealed = cipher.seal(4, plain, Vectors.SEED_C)
+        assertContentEquals(plain, cipher.open(sealed))
+        assertContentEquals(plain, cipher.decrypt(sealed.payload, Vectors.SEED_C))
+        val encrypted = cipher.encrypt(plain, Vectors.SEED_C)
+        assertContentEquals(sealed.payload, encrypted)
+    }
+
+    @Test
+    fun concurrentEncryptDecryptMatchesSingleThread() {
+        val cipher = NearbyFrameCipher(Vectors.KEYS_16)
+        val workers = 8
+        val rounds = 30
+        class Case(val seed: ByteArray, val plain: ByteArray, val ciphertext: ByteArray, val frameBytes: ByteArray)
+        val cases = (0 until workers).map { worker ->
+            (0 until rounds).map { round ->
+                val seed = ByteArray(NearbyFrame.SEED_LENGTH) { i -> ((worker * 19 + round * 11 + i + 1) and 0xFF).toByte() }
+                val plain = ByteArray((round * 5 + worker * 3) % 96) { i -> ((i * 7 + worker + round) and 0xFF).toByte() }
+                val ciphertext = cipher.encrypt(plain, seed)
+                val frame = cipher.seal(2, plain, seed)
+                Case(seed, plain, ciphertext, frame.encode())
+            }
+        }
+        val pool = Executors.newFixedThreadPool(workers)
+        val start = CountDownLatch(1)
+        try {
+            val futures = (0 until workers).map { worker ->
+                pool.submit {
+                    start.await()
+                    for ((round, case) in cases[worker].withIndex()) {
+                        assertContentEquals(case.ciphertext, cipher.encrypt(case.plain, case.seed), "线程 $worker 第 $round 轮加密")
+                        assertContentEquals(case.plain, cipher.decrypt(case.ciphertext, case.seed), "线程 $worker 第 $round 轮解密")
+                        val sealed = cipher.seal(2, case.plain, case.seed)
+                        assertContentEquals(case.frameBytes, sealed.encode(), "线程 $worker 第 $round 轮组帧")
+                        assertContentEquals(case.plain, cipher.open(sealed), "线程 $worker 第 $round 轮 open")
+                    }
+                }
+            }
+            start.countDown()
+            futures.forEach { it.get(30, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     @Test

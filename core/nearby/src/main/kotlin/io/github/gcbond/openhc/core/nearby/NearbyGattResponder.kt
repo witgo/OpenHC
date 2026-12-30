@@ -74,7 +74,12 @@ class NearbyGattResponder(
             return Write(Reply(STATUS_SUCCESS, data), characteristic, data)
         }
         val state = clients.getOrPut(client) { Client() }
-        if (state.preparedFor != null && state.preparedFor != characteristic) state.reset()
+        // 先校验、后修改状态：新特征的请求被拒绝时不破坏之前已合法的准备数据。
+        if (state.preparedFor != null && state.preparedFor != characteristic) {
+            if (offset != 0) return Write(Reply(STATUS_INVALID_OFFSET, null), characteristic, null)
+            if (data.size > maxPreparedBytes) return Write(Reply(STATUS_PREPARE_QUEUE_FULL, null), characteristic, null)
+            state.reset()
+        }
         if (offset != state.prepared.size()) return Write(Reply(STATUS_INVALID_OFFSET, null), characteristic, null)
         if (state.prepared.size() + data.size > maxPreparedBytes) {
             state.reset()

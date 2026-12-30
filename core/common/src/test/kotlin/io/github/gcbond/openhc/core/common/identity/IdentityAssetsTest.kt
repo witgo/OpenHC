@@ -5,6 +5,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 
 class IdentityAssetsTest {
 
@@ -66,6 +67,36 @@ class IdentityAssetsTest {
         )
         for (json in cases) {
             assertFailsWith<IllegalArgumentException>(json) { IdentityAssets.parse(json) }
+        }
+    }
+
+    @Test
+    fun badJsonErrorDoesNotCarryCauseOrSecret() {
+        val secret = "FAKE_SECRET_KEY_VALUE_123456"
+        val malformed = """{"format":1,"nearbyKeys":{"rootKey":"$secret"},"host":{"""
+        val error = assertFailsWith<IllegalArgumentException> { IdentityAssets.parse(malformed) }
+        assertEquals("身份资产不是合法 JSON", error.message)
+        assertNull(error.cause, "不能挂解析库异常（其消息可能带原始 JSON）")
+        val text = error.stackTraceToString()
+        assertFalse(text.contains(secret), text)
+        assertFalse(text.contains("nearbyKeys"), text)
+    }
+
+    @Test
+    fun badBase64ErrorDoesNotCarryCauseOrSecret() {
+        val secret = "not base64! FAKE_SECRET"
+        val keys = listOf(
+            "rootKey" to "AAECAwQFBgc=",
+            "constA" to "CAkKCwwNDg8=",
+            "constB" to "EBESExQVFhc=",
+        )
+        for ((name, value) in keys) {
+            val json = sample.replace("\"$value\"", "\"$secret\"")
+            val error = assertFailsWith<IllegalArgumentException>(name) { IdentityAssets.parse(json) }
+            assertEquals("$name 不是合法 Base64", error.message)
+            assertNull(error.cause, "$name 解码失败不能挂 cause")
+            val text = error.stackTraceToString()
+            assertFalse(text.contains(secret), text)
         }
     }
 }

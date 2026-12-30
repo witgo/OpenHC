@@ -21,9 +21,10 @@ internal class NearbyFrame(
     val flag: Int,
     flagValue: ByteArray,
     payload: ByteArray,
+    copy: Boolean = true,
 ) {
-    private val flagBytes = flagValue.copyOf()
-    private val payloadBytes = payload.copyOf()
+    private val flagBytes = if (copy) flagValue.copyOf() else flagValue
+    private val payloadBytes = if (copy) payload.copyOf() else payload
 
     init {
         require(outerType in 0..Ea.MAX_VALUE) { "外层类型越界: $outerType" }
@@ -35,20 +36,28 @@ internal class NearbyFrame(
     val flagValue: ByteArray get() = flagBytes.copyOf()
     val payload: ByteArray get() = payloadBytes.copyOf()
 
-    /**
-     * 加密帧的 8 字节种子（明文放在标志段的 TLV 1 里）；明文帧返回 null。
-     * 标志段里找不到合格的种子时抛 [MalformedMessageException]。
-     */
-    val seed: ByteArray?
-        get() {
-            if (!isEncrypted) return null
+    /** 种子解析结果缓存一次；明文帧为 null。 */
+    private val seedCache: ByteArray? by lazy {
+        if (!isEncrypted) {
+            null
+        } else {
             val item = Tlv.parseAll(flagBytes).firstOrNull { it.tag == SEED_TAG }
                 ?: throw MalformedMessageException("加密帧的标志段里没有种子")
             if (item.length != SEED_LENGTH) {
                 throw MalformedMessageException("种子应为 $SEED_LENGTH 字节，实际 ${item.length} 字节")
             }
-            return item.value
+            item.valueView()
         }
+    }
+
+    /**
+     * 加密帧的 8 字节种子（明文放在标志段的 TLV 1 里）；明文帧返回 null。
+     * 标志段里找不到合格的种子时抛 [MalformedMessageException]。返回副本。
+     */
+    val seed: ByteArray?
+        get() = seedView()?.copyOf()
+
+    internal fun seedView(): ByteArray? = seedCache
 
     internal fun payloadView(): ByteArray = payloadBytes
 
@@ -68,6 +77,10 @@ internal class NearbyFrame(
         "NearbyFrame(外层类型=$outerType, 标志=$flag, 载荷 ${payloadBytes.size} 字节)"
 
     companion object {
+        /** 数组所有权已经归调用方（例如拆帧器刚从缓冲切出来的新数组），不再重复复制。 */
+        internal fun owned(outerType: Int, flag: Int, flagValue: ByteArray, payload: ByteArray): NearbyFrame =
+            NearbyFrame(outerType, flag, flagValue, payload, copy = false)
+
         const val HEAD = 0x7F
         const val SEED_TAG = 1
         const val SEED_LENGTH = 8
