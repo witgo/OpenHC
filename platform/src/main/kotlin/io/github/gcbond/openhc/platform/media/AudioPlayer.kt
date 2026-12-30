@@ -514,15 +514,21 @@ class AudioPlayer(
         val csd = adts?.audioSpecificConfig() ?: AacConfig.audioSpecificConfig(format.sampleRate, format.channels)
         val rate = adts?.sampleRate ?: format.sampleRate
         val channels = if (adts != null && adts.channelConfig in 1..2) adts.channelConfig else format.channels
+        var codec: MediaCodec? = null
         return try {
             val mediaFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, channels)
             mediaFormat.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
-            val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
             codec.configure(mediaFormat, null, null, 0)
             codec.start()
             decoder = codec
             codec
         } catch (e: Exception) {
+            try {
+                codec?.release()
+            } catch (_: Exception) {
+                // 释放失败也不影响上报。
+            }
             decoderFailed("建不起 AAC 解码器：${e.javaClass.simpleName}：${e.message}")
             null
         }

@@ -69,6 +69,11 @@ class MicCapture(
             override fun toString() = "读麦克风出错（$code）"
         }
 
+        /** 下游 [Sink] 出错；连续/累计到 [MAX_SINK_ERRORS] 次会停止采集，不再只是静默计数。 */
+        class SinkFailed(val detail: String) : Event() {
+            override fun toString() = "麦克风下游处理出错：$detail"
+        }
+
         /**
          * 一段时间里的电平：最大的采样绝对值（0～32767）和全零的块数。开头 1 秒报一次，之后每 10 秒一次。
          * 一直是全零多半是被系统静音（例如应用不在前台）或麦克风被别的应用占着。
@@ -112,6 +117,7 @@ class MicCapture(
     private var record: AudioRecord? = null
     private var echo: AcousticEchoCanceler? = null
     private var noise: NoiseSuppressor? = null
+    @Volatile
     private var thread: Thread? = null
     private var started = false
 
@@ -148,7 +154,7 @@ class MicCapture(
         return true
     }
 
-    /** 停止采集、释放 AudioRecord 和音效，等采集线程退出（最多 [JOIN_MILLIS]）。可以重复调用。 */
+    /** 停止采集、等采集线程退出（最多 [JOIN_MILLIS]）；只有线程确认退出后才释放 AudioRecord。可以重复调用。 */
     override fun close() {
         val rec: AudioRecord?
         synchronized(lock) {
@@ -157,14 +163,19 @@ class MicCapture(
         }
         try {
             rec?.stop()
-        } catch (e: IllegalStateException) {
-            // 没在录音也没关系。
+        } catch (e: RuntimeException) {
+            // 没在录音或已经释放都没关系。
         }
-        thread?.let { if (it !== Thread.currentThread()) it.join(JOIN_MILLIS) }
-        synchronized(lock) {
-            if (record != null) {
-                releaseAll(record!!)
-                record = null
+        val worker = thread
+        if (worker != null && worker !== Thread.currentThread()) worker.join(JOIN_MILLIS)
+        // 采集线程还在读时不能释放：它退出时会在 finally 里自己释放。
+        if (worker == null || !worker.isAlive) {
+            synchronized(lock) {
+                val current = record
+                if (current != null) {
+                    record = null
+                    releaseAll(current)
+                }
             }
         }
     }
@@ -248,47 +259,64 @@ class MicCapture(
         var windowChunks = 0L
         var windowPeak = 0
         var windowSilent = 0L
-        while (running) {
-            val n = rec.read(input, 0, inputFrames)
-            if (n < 0) {
-                readErrors++
-                if (readErrors <= MAX_READ_ERROR_EVENTS) listener.onEvent(Event.ReadFailed(n))
-                if (n == AudioRecord.ERROR_INVALID_OPERATION || n == ERROR_DEAD_OBJECT) break
-                Thread.sleep(READ_ERROR_PAUSE_MILLIS)
-                continue
+        try {
+            while (running) {
+                val n = rec.read(input, 0, inputFrames)
+                if (n < 0) {
+                    readErrors++
+                    if (readErrors <= MAX_READ_ERROR_EVENTS) listener.onEvent(Event.ReadFailed(n))
+                    if (n == AudioRecord.ERROR_INVALID_OPERATION || n == ERROR_DEAD_OBJECT) break
+                    Thread.sleep(READ_ERROR_PAUSE_MILLIS)
+                    continue
+                }
+                if (n == 0) continue
+                val produced = resampler?.process(input, n, converted) ?: n
+                System.arraycopy(if (resampler != null) converted else input, 0, pending, pendingFrames, produced)
+                pendingFrames += produced
+                while (pendingFrames >= chunkFrames) {
+                    val chunkPeak = peakOf(pending, chunkFrames)
+                    if (chunkPeak == 0) {
+                        silent++
+                        windowSilent++
+                    }
+                    if (chunkPeak > peak) peak = chunkPeak
+                    if (chunkPeak > windowPeak) windowPeak = chunkPeak
+                    windowChunks++
+                    PcmResampler.toLittleEndian(pending, chunkFrames, format.channels, out, 0)
+                    try {
+                        sink.onPcm(out, format.chunkBytes)
+                    } catch (e: RuntimeException) {
+                        sinkErrors++
+                        if (sinkErrors <= MAX_SINK_ERROR_EVENTS) {
+                            listener.onEvent(Event.SinkFailed("${e.javaClass.simpleName}：${e.message}"))
+                        }
+                        if (sinkErrors >= MAX_SINK_ERRORS) {
+                            // 下游持续出错（例如编码器坏了）：停止采集并上报，不守着坏管线空转。
+                            running = false
+                            break
+                        }
+                    }
+                    System.arraycopy(pending, chunkFrames, pending, 0, pendingFrames - chunkFrames)
+                    pendingFrames -= chunkFrames
+                    chunks++
+                    // 开头 1 秒报一次电平，之后每 10 秒一次：分得清「采到的是静音」和「送出去了对方没收」。
+                    if (chunks == LEVEL_FIRST_CHUNKS || windowChunks >= LEVEL_EVERY_CHUNKS) {
+                        listener.onEvent(Event.Level(windowChunks, windowPeak, windowSilent))
+                        windowChunks = 0
+                        windowPeak = 0
+                        windowSilent = 0
+                    }
+                }
             }
-            if (n == 0) continue
-            val produced = resampler?.process(input, n, converted) ?: n
-            System.arraycopy(if (resampler != null) converted else input, 0, pending, pendingFrames, produced)
-            pendingFrames += produced
-            while (pendingFrames >= chunkFrames) {
-                val chunkPeak = peakOf(pending, chunkFrames)
-                if (chunkPeak == 0) {
-                    silent++
-                    windowSilent++
-                }
-                if (chunkPeak > peak) peak = chunkPeak
-                if (chunkPeak > windowPeak) windowPeak = chunkPeak
-                windowChunks++
-                PcmResampler.toLittleEndian(pending, chunkFrames, format.channels, out, 0)
-                try {
-                    sink.onPcm(out, format.chunkBytes)
-                } catch (e: RuntimeException) {
-                    sinkErrors++
-                }
-                System.arraycopy(pending, chunkFrames, pending, 0, pendingFrames - chunkFrames)
-                pendingFrames -= chunkFrames
-                chunks++
-                // 开头 1 秒报一次电平，之后每 10 秒一次：分得清「采到的是静音」和「送出去了对方没收」。
-                if (chunks == LEVEL_FIRST_CHUNKS || windowChunks >= LEVEL_EVERY_CHUNKS) {
-                    listener.onEvent(Event.Level(windowChunks, windowPeak, windowSilent))
-                    windowChunks = 0
-                    windowPeak = 0
-                    windowSilent = 0
+        } finally {
+            synchronized(lock) {
+                if (record === rec) {
+                    record = null
+                    releaseAll(rec)
                 }
             }
+            listener.onEvent(Event.Stopped(chunks, readErrors, sinkErrors, peak, silent))
         }
-        listener.onEvent(Event.Stopped(chunks, readErrors, sinkErrors, peak, silent))
     }
 
     private fun peakOf(samples: ShortArray, frames: Int): Int {
@@ -316,6 +344,8 @@ class MicCapture(
         /** AudioRecord 缓冲至少放得下这么多块（20ms 一块）。 */
         private const val BUFFER_CHUNKS = 4
         private const val MAX_READ_ERROR_EVENTS = 3
+        private const val MAX_SINK_ERRORS = 3
+        private const val MAX_SINK_ERROR_EVENTS = 3
         private const val READ_ERROR_PAUSE_MILLIS = 10L
         private const val JOIN_MILLIS = 1_000L
 

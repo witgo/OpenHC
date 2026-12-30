@@ -60,18 +60,13 @@ internal class VirtualModemSession(
         /** 通话下行（手机 → 车机）的拆包器：与媒体音频同一套（`AB ‖ BE16 长度 ‖ IV16 ‖ AES-CTR 密文 → RTP`）。 */
         var downlink: Downlink? = null
 
-        val speakerInfo by lazy {
-            AudioStreamInfo(
-                dataSessionId = sessionId,
-                sampleRate = 48_000,
-                channels = 2,
-                bitsPerSample = 16,
-                requestedCodec = null,
-                codec = AudioCodec.AAC,
-                transport = AudioTransport.UDP,
-                parameters = "",
-                virtualModem = true,
-            )
+        /** 通话下行的流信息：随 [audioParameter] 更新，拆包器与播放端按它解析/建播放器。 */
+        var speakerInfo: AudioStreamInfo = speakerInfoFor(sessionId, audioParameter)
+
+        /** 手机更新了采样参数：记下原文并按新参数重建下行流信息。 */
+        fun updateAudioParameter(parameter: String) {
+            audioParameter = parameter.take(200)
+            speakerInfo = speakerInfoFor(sessionId, audioParameter)
         }
 
         /** 通话上行（车机 → 手机）：手机在 SETUP 的 `Transport` 里给的收端端口（`client_port`）。 */
@@ -105,7 +100,9 @@ internal class VirtualModemSession(
      * 解出的包统一标成 [AudioRoute.CALL]，由播放端放进通话音轨。
      */
     private inner class Downlink(private val stream: Stream) : AudioDepacketizer.Output {
-        val depacketizer = AudioDepacketizer(cipher, stream.speakerInfo, this)
+        /** 创建时这一路的流信息：参数更新重建时，旧拆包器结束后要按旧信息通知播放端关掉旧播放器。 */
+        val info: AudioStreamInfo = stream.speakerInfo
+        val depacketizer = AudioDepacketizer(cipher, info, this)
         var finished = false
         var broken = false
         var received = 0L
@@ -131,7 +128,7 @@ internal class VirtualModemSession(
                 broken = true
             }
             try {
-                listener.onAudioEvent(AudioEvent.PeerClosed(stream.speakerInfo, received))
+                listener.onAudioEvent(AudioEvent.PeerClosed(info, received))
             } catch (_: RuntimeException) {
                 note("通话播放器结束通知失败")
             }
@@ -417,6 +414,27 @@ internal class VirtualModemSession(
                 parameters = stream.audioParameter.take(200),
             )
 
+    /** 虚拟 Modem 下行的流信息：从手机给的 `AudioParameter` 解析，解析不了按 48kHz/双声道/AAC 默认。 */
+    private fun speakerInfoFor(sessionId: String, parameter: String): AudioStreamInfo {
+        val parsed = MicParameters.parse(sessionId, parameter)
+        val codec = if (parsed?.codec == MicCodec.PCM) AudioCodec.PCM else AudioCodec.AAC
+        return AudioStreamInfo(
+            dataSessionId = sessionId,
+            sampleRate = parsed?.sampleRate ?: 48_000,
+            channels = parsed?.channels ?: 2,
+            bitsPerSample = parsed?.bitsPerSample ?: 16,
+            requestedCodec = parsed?.codec?.paraValue,
+            codec = codec,
+            transport = AudioTransport.UDP,
+            parameters = parameter.take(200),
+            virtualModem = true,
+        )
+    }
+
+    private fun sameFormat(a: AudioStreamInfo, b: AudioStreamInfo): Boolean =
+        a.sampleRate == b.sampleRate && a.channels == b.channels &&
+            a.bitsPerSample == b.bitsPerSample && a.codec == b.codec
+
     /**
      * 送一块车机麦克风的声音（通话上行）：打成 RTP 帧，经虚拟 Modem 麦克风的 UDP socket 发到手机的收端端口。
      * 会话没建立、手机没给端口时丢掉并计数。
@@ -593,7 +611,7 @@ internal class VirtualModemSession(
             return
         }
         val stream = Stream(serviceId, serviceType, sessionId)
-        (message.header(AUDIO_PARAMETER) ?: message.header("ParaAudio"))?.let { stream.audioParameter = it.take(200) }
+        (message.header(AUDIO_PARAMETER) ?: message.header("ParaAudio"))?.let { stream.updateAudioParameter(it) }
         stream.state = State.SETTING_UP
         if (isSpeaker) {
             speaker?.let {
@@ -620,7 +638,7 @@ internal class VirtualModemSession(
         }
     }
 
-    /** 不带触发字段、只带 AudioParameter 的参数更新：回 200（与媒体扬声器一致，手机在这一步只等应答）。 */
+    /** 不带触发字段、只带 AudioParameter 的参数更新：回 200，并按新参数刷新下/上行的拆包/打包与播放/采集。 */
     private fun onAudioParameter(message: DmsdpMessage) {
         val cseq = message.header(CSEQ)?.takeIf { CSEQ_PATTERN.matches(it) } ?: return
         val serviceId = message.header(SERVICE_ID) ?: return
@@ -628,11 +646,55 @@ internal class VirtualModemSession(
         val sessionId = message.header(DATA_SESSION_ID)?.takeIf { SESSION_PATTERN.matches(it) } ?: "0"
         reply(serviceId, serviceType, sessionId, cseq)
         val parameter = message.header(AUDIO_PARAMETER)
-        // 记到对应的会话上：拆包器的采样参数从这里取。
-        for (stream in listOfNotNull(speaker, mic)) {
-            if (stream.serviceId == serviceId && parameter != null) stream.audioParameter = parameter.take(200)
+        if (parameter != null) {
+            speaker?.let { stream ->
+                if (stream.serviceId == serviceId) {
+                    val previous = stream.speakerInfo
+                    stream.updateAudioParameter(parameter)
+                    if (!sameFormat(previous, stream.speakerInfo)) refreshSpeakerStream(stream, previous)
+                }
+            }
+            mic?.let { stream ->
+                if (stream.serviceId == serviceId) {
+                    stream.updateAudioParameter(parameter)
+                    refreshMicStream(stream)
+                }
+            }
         }
         note("已应答通话音频参数")
+    }
+
+    /** 通话下行参数变了：通知播放端换用新参数（通话闸门也认新信息），结束旧拆包器并按新参数重建。 */
+    private fun refreshSpeakerStream(stream: Stream, previous: AudioStreamInfo) {
+        val updated = stream.speakerInfo
+        try {
+            listener.onAudioEvent(AudioEvent.Requested(updated))
+        } catch (_: RuntimeException) {
+            note("通话播放器请求通知失败")
+        }
+        val old = stream.downlink
+        if (old != null) {
+            stream.downlink = Downlink(stream)
+            old.finish()
+        }
+        note("通话下行参数更新：${previous.sampleRate}Hz/${previous.channels}声道/${previous.codec.label} → " +
+            "${updated.sampleRate}Hz/${updated.channels}声道/${updated.codec.label}")
+    }
+
+    /** 通话上行参数变了：刷新打包参数并从当前时间戳接着数，通知采集端按新格式重开。 */
+    private fun refreshMicStream(stream: Stream) {
+        val active = stream.uplinkParameters ?: return
+        val updated = micParameters(stream)
+        if (updated.sameFormat(active)) return
+        stream.uplinkParameters = updated
+        stream.uplinkSamples = 0
+        stream.uplinkBase = System.nanoTime() / 100_000
+        try {
+            micListener.onMicEvent(MicEvent.ParametersChanged(updated))
+        } catch (e: RuntimeException) {
+            note("通知麦克风参数变化出错：${e.javaClass.simpleName}")
+        }
+        note("通话上行参数更新：$updated")
     }
 
     private fun onTeardown(message: DmsdpMessage) {

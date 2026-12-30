@@ -55,16 +55,32 @@ internal class ControlChannelAudio {
     }
 
     private val group = Group()
-    /** 一路声音正在拼的组。 */
+    /** 一路声音正在拼的组：用自留数组按需扩容，每拼完一组只把长度清零、不重新分配。 */
     private class Assembly {
         var sequence = -1L
         var count = 0
-        val buffer = java.io.ByteArrayOutputStream()
+        var buffer = ByteArray(0)
+        var size = 0
 
         fun reset() {
             sequence = -1
             count = 0
-            buffer.reset()
+            size = 0
+        }
+
+        fun append(data: ByteArray, offset: Int, length: Int) {
+            val needed = size + length
+            if (needed > buffer.size) {
+                var capacity = if (buffer.isEmpty()) INITIAL_BUFFER else buffer.size
+                while (capacity < needed) capacity *= 2
+                buffer = buffer.copyOf(capacity)
+            }
+            System.arraycopy(data, offset, buffer, size, length)
+            size = needed
+        }
+
+        private companion object {
+            const val INITIAL_BUFFER = 4096
         }
     }
 
@@ -106,20 +122,21 @@ internal class ControlChannelAudio {
             a.reset()
             return true
         }
-        a.buffer.write(payload, HEADER, length)
+        a.append(payload, HEADER, length)
         a.count++
-        if (a.count > MAX_FRAGMENTS || a.buffer.size() > MAX_GROUP_BYTES) {
+        if (a.count > MAX_FRAGMENTS || a.size > MAX_GROUP_BYTES) {
             dropped++
             a.reset()
             return true
         }
         if (position != LAST) return true
-        val whole = a.buffer.toByteArray()
-        a.reset()
-        val header = GROUP_HEADERS.firstOrNull { it < whole.size && u32(whole, it - 4) == whole.size.toLong() }
-        val pcm = if (header == null) 0 else whole.size - header
+        val whole = a.buffer
+        val wholeSize = a.size
+        val header = GROUP_HEADERS.firstOrNull { it < wholeSize && u32(whole, it - 4) == wholeSize.toLong() }
+        val pcm = if (header == null) 0 else wholeSize - header
         if (header == null || pcm % 2 != 0 || (whole[0].toInt() and 0xFF) != service) {
             dropped++
+            a.reset()
             return true
         }
         groups++
@@ -136,6 +153,8 @@ internal class ControlChannelAudio {
             group.bus = u32(whole, BUS_AT).takeIf { it in 0..MAX_BUS }?.toInt() ?: AudioBus.UNKNOWN
         }
         onGroup(group)
+        // 数组留给下一组复用；group.data 只在回调期间有效。
+        a.reset()
         return true
     }
 

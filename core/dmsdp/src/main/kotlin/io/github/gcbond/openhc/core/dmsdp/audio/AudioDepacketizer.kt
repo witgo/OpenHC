@@ -859,7 +859,10 @@ internal object PcmProbe {
     }
 }
 
-/** 逐包累计两种字节序下的平均绝对差，攒够了、差距明显时下结论；全是静音时一直不下结论（按小端放）。 */
+/**
+ * 逐包累计两种字节序下的平均绝对差，攒够了、差距明显时下结论；全是静音（或恒定样本）时攒够样本就按小端放，
+ * 不再每包重复扫描。
+ */
 internal class ByteOrderDetector(private val channels: Int) {
     var order = PcmByteOrder.UNDECIDED
         private set
@@ -872,12 +875,17 @@ internal class ByteOrderDetector(private val channels: Int) {
         if (order != PcmByteOrder.UNDECIDED) return false
         val le = PcmProbe.meanAbsDelta(data, offset, length, channels, bigEndian = false)
         if (le.isNaN()) return false
-        val be = PcmProbe.meanAbsDelta(data, offset, length, channels, bigEndian = true)
+        // 小端差值为 0 时所有样本相同，大端解释的差值也必为 0，不用再扫一遍。
+        val be = if (le == 0.0) 0.0 else PcmProbe.meanAbsDelta(data, offset, length, channels, bigEndian = true)
         val count = length / 2 - channels.coerceIn(1, 8)
         little += le * count
         big += be * count
         deltas += count
-        if (deltas < MIN_DELTAS_TO_DECIDE || maxOf(little, big) == 0.0) return false
+        if (deltas < MIN_DELTAS_TO_DECIDE) return false
+        if (maxOf(little, big) == 0.0) {
+            order = PcmByteOrder.LITTLE_ENDIAN
+            return true
+        }
         order = when {
             little < big * RATIO -> PcmByteOrder.LITTLE_ENDIAN
             big < little * RATIO -> PcmByteOrder.BIG_ENDIAN

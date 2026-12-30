@@ -17,6 +17,7 @@ import io.github.gcbond.openhc.core.dmsdp.audio.PhoneCallPhase
 import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.AudioFocusController
 import io.github.gcbond.openhc.platform.media.AudioFocusPolicy
+import io.github.gcbond.openhc.platform.media.AudioLaneSupervisor
 import io.github.gcbond.openhc.platform.media.AudioPlayer
 import io.github.gcbond.openhc.platform.media.AudioTuning
 import io.github.gcbond.openhc.platform.media.AudioUsage
@@ -24,6 +25,10 @@ import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.wireless.DebugOverrides
 import java.io.Closeable
 import java.util.EnumMap
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 /**
  * 一次连接的声音出口：接会话的音频回调（都在协议线程上），按数据会话里的每一路（SSRC）和它该放的通道各建一个
@@ -94,12 +99,20 @@ internal class AudioOutput(
         }
     }
     private var focus: AudioFocusController? = null
+    private var rebuilds: ScheduledExecutorService? = null
     private var closed = false
     private var muted = 0L
 
     /** 一路声音。[sounding] 跟着播放器的「开始出声 / 放空」走，焦点按它算这个用途还在不在响。 */
-    private inner class Stream(val key: StreamKey, val usage: AudioUsage) : AudioPlayer.Listener {
+    private inner class Stream(
+        val key: StreamKey,
+        val usage: AudioUsage,
+        val format: AudioPlayer.Format,
+        val tuning: AudioTuning,
+    ) : AudioPlayer.Listener {
+        @Volatile
         lateinit var player: AudioPlayer
+        val supervisor = AudioLaneSupervisor()
         var packets = 0L
 
         /** 上一包到达的本机时刻（毫秒）和它的时间戳、序号：停顿后恢复时记一行，分清是晚到的连续数据还是手机重新开播。 */
@@ -112,9 +125,15 @@ internal class AudioOutput(
         override fun onAudioPlayerEvent(event: AudioPlayer.Event) {
             Log.i(TAG, "[$attemptId] ${label()}播放器：$event")
             when (event) {
-                is AudioPlayer.Event.Started, is AudioPlayer.Event.Resumed -> sound(true)
+                is AudioPlayer.Event.Started, is AudioPlayer.Event.Resumed -> {
+                    supervisor.onSound(SystemClock.elapsedRealtime())
+                    sound(true)
+                }
                 is AudioPlayer.Event.Starved -> sound(false)
-                is AudioPlayer.Event.Failed -> if (event.fatal) sound(false)
+                is AudioPlayer.Event.Failed -> if (event.fatal) {
+                    sound(false)
+                    scheduleRebuild(this, event.detail)
+                }
                 else -> Unit
             }
         }
@@ -243,11 +262,14 @@ internal class AudioOutput(
 
     /** 连接结束：停掉播放、放掉焦点、写完抓包。只在调度线程上调用（执行器已经停了，不会再有回调）。 */
     override fun close() {
-        val all = synchronized(lock) {
+        val (all, scheduler) = synchronized(lock) {
             if (closed) return
             closed = true
-            streams.values.toList().also { streams.clear() }
+            val gone = streams.values.toList()
+            streams.clear()
+            gone to rebuilds.also { rebuilds = null }
         }
+        scheduler?.shutdownNow()
         for (stream in all) stream.finish()
         // 各路的「停止出声」已经投给焦点控制；它在这些之后放掉全部焦点、停线程。
         synchronized(lock) { focus.also { focus = null } }?.close()
@@ -365,14 +387,13 @@ internal class AudioOutput(
             return unsupported(info, e.message ?: "格式不支持")
         }
         val usage = usageOf(packet.route)
-        val stream = Stream(key, usage)
         val cushioned = wireless && (usage == AudioUsage.MEDIA || usage == AudioUsage.NAVIGATION)
         // 垫了底的两路留住晚到的数据（调试构建可以用 debug.openhc.audio_legacy 切回旧做法对照）。
         val keepLate = cushioned && !DebugOverrides.legacyAudioBuffer
         val chosen = if (cushioned) tuning.withCushion(WIRELESS_CUSHION_MILLIS, keepLate) else tuning
+        val stream = Stream(key, usage, format, chosen)
         // 导航那一路按设置加增益，其余用途 gainFor 恒为 1。
-        stream.player = AudioPlayer(format, stream, chosen, usage, chosen.gainFor(usage))
-        volumes[usage]?.let { stream.player.setVolume(it) }
+        stream.player = createPlayer(stream)
         streams[key] = stream
         Log.i(
             TAG,
@@ -409,6 +430,59 @@ internal class AudioOutput(
         unsupportedSessions += stream
         Log.w(TAG, "[$attemptId] 放不了这次的声音：$why")
         return null
+    }
+
+    /** 在持有 [lock] 时调用：按这一路的格式、调音和当前音量建播放器。 */
+    private fun createPlayer(stream: Stream): AudioPlayer {
+        val player = AudioPlayer(
+            stream.format,
+            stream,
+            stream.tuning,
+            stream.usage,
+            stream.tuning.gainFor(stream.usage),
+        )
+        volumes[stream.usage]?.let { player.setVolume(it) }
+        return player
+    }
+
+    /** 播放器 fatal 失败后按退避策略重建这一路；次数用完就放弃，不再永久静默重试。 */
+    private fun scheduleRebuild(stream: Stream, detail: String) {
+        val delay = stream.supervisor.onFatal(SystemClock.elapsedRealtime()) ?: run {
+            Log.w(TAG, "[$attemptId] ${stream.label()}播放器多次失败，不再重建：$detail")
+            return
+        }
+        val scheduler = synchronized(lock) {
+            if (closed) return
+            rebuilds ?: Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "OpenHC-AudioRebuild-$attemptId").apply { isDaemon = true }
+            }.also { rebuilds = it }
+        }
+        Log.i(
+            TAG,
+            "[$attemptId] ${stream.label()}播放器失败（$detail），${delay}ms 后重建（第 ${stream.supervisor.attempts} 次）",
+        )
+        try {
+            scheduler.schedule({
+                try {
+                    rebuild(stream)
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "[$attemptId] ${stream.label()}播放器重建出错：${e.javaClass.simpleName}：${e.message}")
+                }
+            }, delay, TimeUnit.MILLISECONDS)
+        } catch (e: RejectedExecutionException) {
+            // 已经在收尾。
+        }
+    }
+
+    private fun rebuild(stream: Stream) {
+        val old = synchronized(lock) {
+            if (closed || streams[stream.key] !== stream) return
+            val previous = stream.player
+            stream.player = createPlayer(stream)
+            previous
+        }
+        // 旧播放器已经 fatal 并自行退出；这里关闭是幂等兜底。
+        old.close()
     }
 
     private fun stopSession(session: AudioStreamInfo, why: String) {

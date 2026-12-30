@@ -128,7 +128,13 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
                 MicCapture.Sink { data, length -> created.encode(data, length) }
             }
         }
-        val created = MicCapture(format, sink) { event -> Log.i(TAG, "[$attemptId] $event") }
+        val created = MicCapture(format, sink) { event ->
+            Log.i(TAG, "[$attemptId] $event")
+            if (event is MicCapture.Event.SinkFailed) {
+                // 采集端已经因下游持续出错停下或即将停下：尽快关掉编码器等资源。
+                post { if (capture != null) stop("麦克风下游出错") }
+            }
+        }
         if (!created.start()) {
             encoder?.close()
             encoder = null

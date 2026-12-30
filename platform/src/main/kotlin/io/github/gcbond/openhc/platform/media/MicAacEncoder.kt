@@ -23,17 +23,24 @@ class MicAacEncoder(
         fun onFrame(frame: ByteArray)
     }
 
+    init {
+        require(AacConfig.sampleRateIndex(sampleRate) >= 0) { "采样率不在 ADTS 表里: $sampleRate" }
+        require(channels in 1..2) { "只支持单声道和双声道: $channels" }
+    }
+
     private val codec: MediaCodec = MediaCodec.createEncoderByType(MIME)
     private val info = MediaCodec.BufferInfo()
     private var presentationUs = 0L
     private var closed = false
 
-    /** 送进编码器的块数、因输入队列满丢掉的块数、交出的帧数。 */
+    /** 送进编码器的块数、因输入队列满或取不到输入缓冲丢掉的块数、交出的帧数、下游回调出错丢掉的帧数。 */
     var chunks = 0L
         private set
     var dropped = 0L
         private set
     var frames = 0L
+        private set
+    var sinkErrors = 0L
         private set
 
     /** 码率：16kHz 及以下每声道 32kbps，更高的每声道 64kbps。 */
@@ -60,6 +67,8 @@ class MicAacEncoder(
         if (index >= 0) {
             val buffer = codec.getInputBuffer(index)
             if (buffer == null) {
+                // 取不到缓冲也必须把索引归还，否则编码器的输入槽位永久少一个。
+                codec.queueInputBuffer(index, 0, 0, 0, 0)
                 dropped++
             } else {
                 buffer.clear()
@@ -81,17 +90,26 @@ class MicAacEncoder(
             if (index == MediaCodec.INFO_TRY_AGAIN_LATER) return
             // 输出格式变化等通知：不带数据，接着取。
             if (index < 0) continue
-            val buffer = codec.getOutputBuffer(index)
-            val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-            if (buffer != null && !isConfig && info.size > 0 && info.size + AdtsWriter.HEADER_BYTES <= AdtsWriter.MAX_FRAME_BYTES) {
-                val frame = ByteArray(AdtsWriter.HEADER_BYTES + info.size)
-                AdtsWriter.write(frame, 0, sampleRate, channels, info.size)
-                buffer.position(info.offset)
-                buffer.get(frame, AdtsWriter.HEADER_BYTES, info.size)
-                frames++
-                sink.onFrame(frame)
+            try {
+                val buffer = codec.getOutputBuffer(index)
+                val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                if (buffer != null && !isConfig && info.size > 0 && info.size + AdtsWriter.HEADER_BYTES <= AdtsWriter.MAX_FRAME_BYTES) {
+                    val frame = ByteArray(AdtsWriter.HEADER_BYTES + info.size)
+                    AdtsWriter.write(frame, 0, sampleRate, channels, info.size)
+                    buffer.position(info.offset)
+                    buffer.get(frame, AdtsWriter.HEADER_BYTES, info.size)
+                    frames++
+                    try {
+                        sink.onFrame(frame)
+                    } catch (e: RuntimeException) {
+                        sinkErrors++
+                        throw e
+                    }
+                }
+            } finally {
+                // 不管写 ADTS 头、取缓冲还是下游回调是否出错，都要归还输出缓冲索引。
+                codec.releaseOutputBuffer(index, false)
             }
-            codec.releaseOutputBuffer(index, false)
         }
     }
 
