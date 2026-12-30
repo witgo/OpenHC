@@ -197,4 +197,33 @@ class H264SpsTest {
             H264Sps.parse(spsNal(profile = 100, chromaFormatIdc = 4))
         }
     }
+
+    @Test
+    fun acceptsFrameAtTotalMacroblockLimit() {
+        // 192×192 宏块 = 36864 宏块，恰好等于 H.264 level 5.1 的整帧总宏块上限，应正常解析。
+        val sps = H264Sps.parse(
+            spsNal(profile = 66, widthMbs = 192, heightMapUnits = 192, frameMbsOnly = true),
+        )
+        assertEquals(66, sps.profileIdc)
+        assertTrue(sps.frameMbsOnly)
+        assertEquals(192 * 16, sps.codedWidth)
+        assertEquals(192 * 16, sps.codedHeight)
+        assertEquals(192 * 16, sps.width)
+        assertEquals(192 * 16, sps.height)
+    }
+
+    @Test
+    fun rejectsFrameExceedingTotalMacroblockLimit() {
+        // 193×192 宏块 = 37056 宏块，超过 36864 上限。
+        val exceeded = assertFailsWith<MalformedMessageException>("193×192 宏块超过整帧总宏块上限") {
+            H264Sps.parse(spsNal(widthMbs = 193, heightMapUnits = 192))
+        }
+        assertEquals("SPS 的总宏块数超出范围", exceeded.message)
+
+        // 宽 1024、高 64 宏块：每边都在单边上限 1024 内，但总宏块数 65536 仍超限。
+        val wide = assertFailsWith<MalformedMessageException>("1024×64 宏块超过整帧总宏块上限") {
+            H264Sps.parse(spsNal(widthMbs = 1024, heightMapUnits = 64))
+        }
+        assertEquals("SPS 的总宏块数超出范围", wide.message)
+    }
 }

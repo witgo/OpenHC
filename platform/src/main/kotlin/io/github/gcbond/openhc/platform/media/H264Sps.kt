@@ -40,6 +40,9 @@ data class H264Sps(
         /** 宽、高的宏块数上限（16384 像素），超过就当格式错误，不拿荒唐的尺寸去配解码器。 */
         private const val MAX_MBS = 1024
 
+        /** 整帧总宏块数上限（H.264 level 5.1：36864 宏块，约 4080x2304），防止 16384x16384 这类尺寸。 */
+        private const val MAX_FRAME_MBS = 36_864L
+
         /**
          * 解析一个 SPS NAL 单元：[offset] 指向 NAL 头字节（不含起始码），载荷里可以带防竞争字节。
          * 尺寸之前的字段不合法就抛 [MalformedMessageException]。VUI 读不出来不算错，只是 [maxNumReorderFrames]
@@ -108,6 +111,8 @@ data class H264Sps(
             val codedWidth = widthMbs * 16
             val frameHeightMbs = (if (frameMbsOnly) 1 else 2) * heightMapUnits
             if (frameHeightMbs > MAX_MBS) throw MalformedMessageException("SPS 的高度超出范围")
+            val totalFrameMbs = widthMbs.toLong() * frameHeightMbs.toLong()
+            if (totalFrameMbs > MAX_FRAME_MBS) throw MalformedMessageException("SPS 的总宏块数超出范围")
             val codedHeight = frameHeightMbs * 16
 
             // 裁剪单位：单色或四个分量分开编码时按亮度像素；否则按色度采样间隔，场编码时纵向再乘 2。

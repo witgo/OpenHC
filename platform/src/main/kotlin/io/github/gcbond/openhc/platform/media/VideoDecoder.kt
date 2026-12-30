@@ -349,46 +349,52 @@ class VideoDecoder @JvmOverloads constructor(
     }
 
     /**
-     * 设置输出 Surface（界面线程，在 SurfaceHolder 的回调里调用）。null 表示 Surface 没了：返回时保证解码器已经
-     * 不再往原来的 Surface 上画（切到了占位 Surface，或者解码器已释放）。同一个 Surface 对象销毁后重建，中间要先传过 null。
+     * 设置输出 Surface（界面线程，在 SurfaceHolder 的回调里调用）。null 表示 Surface 没了。
+     * 请求异步排到解码线程执行（返回不等解码器配置/切换完成）；执行时会重新校验 Surface 是否有效，
+     * 无效按 null 处理（切到占位 Surface 或释放解码器）。同一个 Surface 对象销毁后重建，中间要先传过 null。
      * 换到新的视图 Surface 后，在解码线程上重放缓存，把最后一帧画出来（见类注释）。
-     * 正在配置解码器时会等配置完成（通常一两百毫秒以内）。
      */
     fun setSurface(surface: Surface?) {
-        lock.withLock {
-            if (closed) return
-            val target = surface?.takeIf { it.isValid }
-            if (target === viewSurface) return
-            viewSurface = target
-            surfaceGeneration++
-            // 排在下面的重放前面：重放出来的最后一帧按新 Surface 重新起拍。
-            handler.post(pacerReset)
-            val c = codec ?: return
-            if (target != null) {
-                if (switchOutputLocked(c, target)) {
-                    outputOnPlaceholder = false
-                    closePlaceholderLocked()
-                    Log.i(TAG, "输出切回视图 Surface")
-                    scheduleReplayLocked(c)
-                } else {
-                    teardownLocked(ResyncReason.SURFACE_LOST)
-                }
-                return
+        val requested = surface?.takeIf { it.isValid }
+        handler.post {
+            lock.withLock {
+                if (!closed) applySurfaceLocked(requested)
             }
-            val sps = codecSps
-            if (options.decodeWithoutSurface && sps != null) {
-                val placeholderSurface = placeholderLocked(sps.width, sps.height)
-                if (placeholderSurface != null) {
-                    // 先标记再切：切换过程中出的帧直接还给解码器，不往占位 Surface 上送。
-                    outputOnPlaceholder = true
-                    if (switchOutputLocked(c, placeholderSurface)) {
-                        Log.i(TAG, "没有视图 Surface，输出切到占位 Surface，继续解码")
-                        return
-                    }
-                }
-            }
-            teardownLocked(ResyncReason.SURFACE_LOST)
         }
+    }
+
+    private fun applySurfaceLocked(surface: Surface?) {
+        val target = surface?.takeIf { it.isValid }
+        if (target === viewSurface) return
+        viewSurface = target
+        surfaceGeneration++
+        // 排在下面的重放前面：重放出来的最后一帧按新 Surface 重新起拍。
+        handler.post(pacerReset)
+        val c = codec ?: return
+        if (target != null) {
+            if (switchOutputLocked(c, target)) {
+                outputOnPlaceholder = false
+                closePlaceholderLocked()
+                Log.i(TAG, "输出切回视图 Surface")
+                scheduleReplayLocked(c)
+            } else {
+                teardownLocked(ResyncReason.SURFACE_LOST)
+            }
+            return
+        }
+        val sps = codecSps
+        if (options.decodeWithoutSurface && sps != null) {
+            val placeholderSurface = placeholderLocked(sps.width, sps.height)
+            if (placeholderSurface != null) {
+                // 先标记再切：切换过程中出的帧直接还给解码器，不往占位 Surface 上送。
+                outputOnPlaceholder = true
+                if (switchOutputLocked(c, placeholderSurface)) {
+                    Log.i(TAG, "没有视图 Surface，输出切到占位 Surface，继续解码")
+                    return
+                }
+            }
+        }
+        teardownLocked(ResyncReason.SURFACE_LOST)
     }
 
     override fun onVideoSuppressed() {
@@ -827,7 +833,7 @@ class VideoDecoder @JvmOverloads constructor(
         val csd0 = params.csd0()
         val csd1 = params.csd1()
         val decodeOrder = sps.reorderFree || !sawBSlice
-        val inputSize = maxOf(maxInputSize, sps.codedWidth * sps.codedHeight, MIN_INPUT_SIZE)
+        val inputSize = VideoDecoderLimits.inputSize(maxInputSize, sps.codedWidth, sps.codedHeight)
         val candidates: List<DecoderCatalog.Candidate?> =
             DecoderCatalog.candidates(sps.width, sps.height).ifEmpty { listOf(null) }
         for (candidate in candidates) {
@@ -1261,8 +1267,8 @@ class VideoDecoder @JvmOverloads constructor(
         val TIERS_WITHOUT_VENDOR = intArrayOf(TIER_STANDARD, TIER_INPUT_SIZE, TIER_BARE)
 
         /** 输入缓冲至少这么大：画面很小时，关键帧也可能比按像素数估的大。 */
-        const val MIN_INPUT_SIZE = 512 * 1024
-        const val MAX_INPUT_SIZE = 16 * 1024 * 1024
+        const val MIN_INPUT_SIZE = VideoDecoderLimits.MIN_INPUT_SIZE
+        const val MAX_INPUT_SIZE = VideoDecoderLimits.MAX_INPUT_SIZE
 
         const val PLACEHOLDER_IMAGES = 2
 
