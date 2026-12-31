@@ -25,6 +25,7 @@ fun ProjectionSurface(
     immersive: Boolean = true,
     fullScreen: Boolean = true,
     touchResetKey: Int = 0,
+    onAreaChanged: ((Int, Int) -> Unit)? = null,
 ) {
     val latestOnInput by rememberUpdatedState(onInput)
     // 已经处理过的 touchResetKey；第一次组合时的值不触发。
@@ -36,6 +37,7 @@ fun ProjectionSurface(
                 this.onInput = { latestOnInput(it) }
                 // 首次布局就要知道这次连接的全屏设置：实测投屏区域要带上它（见 ProjectionView.onSizeChanged）。
                 this.fullScreen = startedFullScreen
+                this.onAreaChanged = onAreaChanged
             }
         },
         modifier = modifier,
@@ -43,6 +45,7 @@ fun ProjectionSurface(
         update = { view ->
             view.fullScreen = fullScreen
             view.immersive = immersive
+            view.onAreaChanged = onAreaChanged
             view.setVideoSize(videoWidth, videoHeight)
             view.attachDecoder(decoder)
             if (appliedReset[0] != touchResetKey) {

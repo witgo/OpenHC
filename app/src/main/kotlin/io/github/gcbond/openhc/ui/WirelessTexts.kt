@@ -113,6 +113,7 @@ private fun endedText(cause: WirelessEndCause, direct: Boolean): String {
     val text = when (cause) {
         WirelessEndCause.UserStop -> stringResource(R.string.end_user_stop)
         WirelessEndCause.SettingChanged -> stringResource(R.string.end_setting_changed)
+        WirelessEndCause.GeometryChanged -> stringResource(R.string.end_geometry_changed)
         is WirelessEndCause.Failure -> stringResource(R.string.end_failure, cause.message)
         is WirelessEndCause.Session -> wirelessEndText(cause.reason, direct)
     }

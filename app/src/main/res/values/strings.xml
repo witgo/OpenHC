@@ -82,6 +82,7 @@
     <!-- 结束原因 -->
     <string name="end_user_stop">已停止</string>
     <string name="end_setting_changed">设置已更改</string>
+    <string name="end_geometry_changed">投屏区域已变化，重新连接</string>
     <string name="end_with_detail">%1$s（%2$s）</string>
     <string name="end_failure">出错（%1$s）</string>
     <string name="end_wired_busy">上一次有线连接还没结束，请稍后再试；还不行就重启应用</string>

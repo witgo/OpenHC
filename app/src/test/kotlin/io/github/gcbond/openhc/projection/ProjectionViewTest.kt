@@ -63,6 +63,20 @@ class ProjectionViewTest {
         assertTrue(AppSettings(context).projectionArea!!.startsWith("300,100,true,"), AppSettings(context).projectionArea)
     }
 
+    @Test
+    fun areaChangesReachListenerEvenWhenTheLogIsThrottledAndFloatingIsSilent() {
+        val areas = ArrayList<Pair<Int, Int>>()
+        view.onAreaChanged = { width, height -> areas += width to height }
+
+        invokeOnSizeChanged(200, 100, 0, 0)
+        invokeOnSizeChanged(300, 100, 200, 0)
+        assertEquals(listOf(200 to 100, 300 to 100), areas, "日志限频不能吞掉重新协商需要的尺寸变化")
+
+        view.floating = true
+        invokeOnSizeChanged(400, 100, 300, 0)
+        assertEquals(listOf(200 to 100, 300 to 100), areas, "悬浮小窗的尺寸不能触发整屏画布重连")
+    }
+
     private fun invokeOnSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
         val method = ProjectionView::class.java.getDeclaredMethod(
             "onSizeChanged",

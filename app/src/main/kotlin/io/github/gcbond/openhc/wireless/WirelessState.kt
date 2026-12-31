@@ -66,6 +66,11 @@ sealed class WirelessEndCause {
         override fun toString() = "设置已更改"
     }
 
+    /** 车机投屏区域方向或大小变了：按新尺寸重新连接。 */
+    object GeometryChanged : WirelessEndCause() {
+        override fun toString() = "投屏区域已变化，重新连接"
+    }
+
     /** 会话结束。[reason] 的 toString 不含密钥和设备标识。 */
     class Session(val reason: WirelessEndReason) : WirelessEndCause() {
         override fun toString() = "Session($reason)"
@@ -335,6 +340,11 @@ class WirelessEndTracker {
     @Synchronized
     fun onSettingChanged() {
         if (first == null) first = WirelessEndCause.SettingChanged
+    }
+
+    @Synchronized
+    fun onGeometryChanged() {
+        if (first == null) first = WirelessEndCause.GeometryChanged
     }
 
     @Synchronized

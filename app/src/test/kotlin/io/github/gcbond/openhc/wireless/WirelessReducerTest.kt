@@ -298,6 +298,19 @@ class WirelessReducerTest {
     }
 
     @Test
+    fun geometryChangedEndIsShownAsNoticeAndKeepsTheFirstCause() {
+        val state = run(WirelessSignal.AttemptStarted(1), WirelessSignal.AttemptFinished(WirelessEndCause.GeometryChanged))
+        val notice = assertIs<WirelessNotice.Ended>(state.notice)
+        assertSame(WirelessEndCause.GeometryChanged, notice.cause)
+        assertEquals("投屏区域已变化，重新连接", WirelessEndCause.GeometryChanged.toString())
+
+        val tracker = WirelessEndTracker()
+        tracker.onGeometryChanged()
+        tracker.onUserStop()
+        assertSame(WirelessEndCause.GeometryChanged, tracker.result())
+    }
+
+    @Test
     fun autoHoldSurvivesTheIdleTransitionsButNotANewAttempt() {
         var state = run(WirelessSignal.AutoHoldChanged(AutoHold.NO_PAIRED_PHONE))
         assertEquals(AutoHold.NO_PAIRED_PHONE, state.autoHold)

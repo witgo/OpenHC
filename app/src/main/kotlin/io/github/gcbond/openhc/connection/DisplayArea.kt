@@ -20,7 +20,8 @@ import io.github.gcbond.openhc.settings.AppSettings
 internal object DisplayArea {
     /**
      * 这次连接开始时用的全屏设置。投屏页按它藏栏，保证画面区域和这次声明给手机的尺寸一致：
-     * 连接中途改设置不影响本次（手机中途不理会尺寸变化）。
+     * 连接中途改设置不影响本次（手机中途不理会尺寸变化）；窗口方向或可用区域的宽高比变了，
+     * 无线连接会按新尺寸自动重连，见 WirelessController.onProjectionAreaSettled。
      */
     @Volatile
     var activeFullScreen: Boolean = true

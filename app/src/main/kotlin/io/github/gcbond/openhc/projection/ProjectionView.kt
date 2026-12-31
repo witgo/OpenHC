@@ -67,6 +67,10 @@ class ProjectionView @JvmOverloads constructor(
 
     /** 悬浮窗的局部尺寸不能写回下次连接用的整屏画布。挂到窗口之前设置。 */
     internal var floating = false
+
+    /** 视图实际占用的尺寸变了（只在非悬浮窗），在主线程回调；用来发现需要重新协商的窗口比例变化。 */
+    var onAreaChanged: ((width: Int, height: Int) -> Unit)? = null
+
     private val surfaceView = SurfaceView(context)
     private val touchMapper = TouchMapper(edgeSlopPx = EDGE_SLOP_DP * resources.displayMetrics.density)
     private val sizeLogLimiter = LogLimiter(500L)
@@ -169,6 +173,7 @@ class ProjectionView @JvmOverloads constructor(
         super.onSizeChanged(width, height, oldWidth, oldHeight)
         if (floating || width <= 0 || height <= 0) return
         DisplayArea.onProjectionArea(context, width, height, fullScreen)
+        onAreaChanged?.invoke(width, height)
         val declaredWidth = DisplayArea.declaredWidth
         val declaredHeight = DisplayArea.declaredHeight
         val suppressed = sizeLogLimiter.allow("size") ?: return
@@ -176,7 +181,7 @@ class ProjectionView @JvmOverloads constructor(
         Log.i(
             TAG,
             "投屏区域 ${width}x$height，本次声明画布 ${declaredWidth}x$declaredHeight" +
-                if (declaredWidth > 0 && (width != declaredWidth || height != declaredHeight)) "（不一致：按实测区域声明要下次连接才生效）" else "" +
+                if (declaredWidth > 0 && (width != declaredWidth || height != declaredHeight)) "（宽高比变了时无线会按新区域重新连接）" else "" +
                 note,
         )
     }

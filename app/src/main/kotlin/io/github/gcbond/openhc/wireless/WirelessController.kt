@@ -54,6 +54,7 @@ import io.github.gcbond.openhc.platform.wifi.LocalHotspotOwner
 import io.github.gcbond.openhc.platform.wifi.MacText
 import io.github.gcbond.openhc.platform.wifi.WifiDirectGroupOwner
 import io.github.gcbond.openhc.platform.wifi.WifiStatus
+import io.github.gcbond.openhc.projection.ProjectionGeometry
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.settings.ClarityPreferences
@@ -296,6 +297,30 @@ class WirelessController(
         teardown(current)
     }
 
+    /**
+     * 投屏视图连续稳定后的实际像素（界面线程回调）。方向和可用区域变了，手机仍按旧画布排版时，
+     * 只有按新尺寸重开一次连接才能让它重新协商；宽高比没变、只是画面大小变了时继续本地缩放。
+     * [attemptId] 是这次投屏的无线连接编号，防止旧投屏视图迟到的回调重启新连接。
+     */
+    fun onProjectionAreaSettled(attemptId: Int, width: Int, height: Int) = post {
+        val current = attempt ?: return@post
+        if (current.id != attemptId || !current.projected || current.tearingDown ||
+            state.value.phase != WirelessPhase.PROJECTING
+        ) {
+            return@post
+        }
+        if (!ProjectionGeometry.aspectChanged(width, height, current.canvasWidth, current.canvasHeight)) return@post
+        Log.i(
+            TAG,
+            "第 ${current.id} 次无线连接的投屏区域 ${width}x$height 与声明画布 " +
+                "${current.canvasWidth}x${current.canvasHeight} 宽高比不同，按新尺寸重新连接",
+        )
+        current.stopReason = StopReason.GEOMETRY_CHANGED
+        current.causes.onGeometryChanged()
+        apply(WirelessSignal.StopRequested)
+        teardown(current)
+    }
+
     /** 界面回到前台（含开机自动打开）：「自动连接手机」开着就拨最近连成功的那台（一次蓝牙连接只拨一次）。 */
     fun onAppForeground() = post {
         dialFromUi("界面回到前台")
@@ -486,6 +511,7 @@ class WirelessController(
         reconnect: ReconnectTarget? = null,
         resumeWiredAfter: Boolean = false,
         dial: ReconnectTarget? = null,
+        geometryRestart: Boolean = false,
     ) {
         if (attempt != null) return
         userStopped = false
@@ -594,9 +620,14 @@ class WirelessController(
         // 点「开始」顺带拨的也记进拨号规则：自动拨号不再叠着拨这台手机。
         (reconnect ?: dial)?.let { triggers.commitDial(it.address, SystemClock.elapsedRealtime()) }
         inputTarget = current
+        val startLabel = when {
+            kind == Kind.RECONNECT -> "车机主动回连"
+            geometryRestart -> "画面尺寸变化后重新连接"
+            else -> "用户开始"
+        }
         Log.i(
             TAG,
-            "第 ${current.id} 次无线连接（${if (kind == Kind.RECONNECT) "车机主动回连" else "用户开始"}）：" +
+            "第 ${current.id} 次无线连接（$startLabel）：" +
                 "蓝牙地址来源 ${bluetooth.source}，deviceId ${config.deviceId.take(4)}…，" +
                 "画布 ${display.width}x${display.height}@${display.fps} dpi ${display.dpi}（界面大小 ${settings.uiScalePercent}%），系统 ${Build.VERSION.SDK_INT}，$wifi，" +
                 "已配对手机 ${trustStore.peerCount} 台，声音 ${audio ?: "关"}，手机加入的网络 ${when { carHotspot != null -> "车机自带热点（$carHotspot${if (carHotspotAutoOpen) "，自动打开" else ""}）"; directGroup -> "WiFi 直连组"; else -> "本地热点" }}，" +
@@ -968,6 +999,9 @@ class WirelessController(
 
         /** 前台服务起不来或被系统结束：等界面回到前台再试。 */
         SERVICE_GONE,
+
+        /** 投屏窗口方向或可用区域变了：按新尺寸重新协商画布。 */
+        GEOMETRY_CHANGED,
     }
 
     private inner class Attempt(
@@ -992,6 +1026,10 @@ class WirelessController(
         /** 扫码等待时同时由车机去拨的手机（[Kind.MANUAL] 点「开始」时），其他为 null。 */
         val dial: ReconnectTarget? = null,
     ) {
+        /** 这次连接声明给手机的画布；投屏区域宽高比变了要按新尺寸重新连接。 */
+        val canvasWidth: Int = config.display.width
+        val canvasHeight: Int = config.display.height
+
         /** 投屏开始过。 */
         var projected = false
 
@@ -1319,6 +1357,19 @@ class WirelessController(
             setAutoHold(AutoHold.FOREGROUND_UNAVAILABLE)
             releaseForeground()
             return
+        }
+        if (current.stopReason == StopReason.GEOMETRY_CHANGED) {
+            val target = current.phoneAddress?.let { address ->
+                BluetoothStatus.adapter(app)?.let { adapter ->
+                    phoneName(adapter, address)?.let { ReconnectTarget(address, it) }
+                }
+            }
+            Log.i(
+                TAG,
+                "投屏区域变了，按新尺寸重新连接" + (target?.let { "（拨 ${MacText.mask(it.address)}）" } ?: "（等手机连回来）"),
+            )
+            begin(Kind.MANUAL, dial = target, geometryRestart = true)
+            if (attempt != null) return
         }
         // 点「开始」时车机拨通了手机、手机却没跟着连（没确认、要输码……）：再亮一次二维码等扫码，这次不拨，不会来回重复。
         val reason = (current.causes.result() as? WirelessEndCause.Session)?.reason

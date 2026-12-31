@@ -563,7 +563,13 @@ private fun AppRoot(
         Screen.PROJECTION -> if (showingWindow) {
             LaunchedEffect(Unit) { screen = Screen.HOME }
         } else if (projectionWireless) {
-            ProjectionScreen(wState.projection, wDecoder, wTouchResets, onInput = { host.wireless.sendInput(it) })
+            ProjectionScreen(
+                wState.projection, wDecoder, wTouchResets,
+                onInput = { host.wireless.sendInput(it) },
+                onAreaChanged = { width, height ->
+                    host.wireless.onProjectionAreaSettled(wState.attempt, width, height)
+                },
+            )
         } else {
             ProjectionScreen(state, decoder, touchResets, onInput = controller::sendInput)
         }
