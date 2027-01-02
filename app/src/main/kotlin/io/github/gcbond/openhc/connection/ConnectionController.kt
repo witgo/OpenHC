@@ -413,8 +413,7 @@ class ConnectionController(
         }
         if (!requestForeground()) return block(Notice.StartFailed(app.getString(R.string.wireless_notice_foreground_failed)))
 
-        val grace = UsbAutoConnectPolicy.permissionGraceMs(UsbAutoConnect.isEnabled(app), settings.usbAttachAccepted)
-        val current = Attempt(++attemptCounter, identity, config, grace)
+        val current = Attempt(++attemptCounter, identity, config)
         attempt = current
         inputTarget = current
         Log.i(
@@ -422,7 +421,7 @@ class ConnectionController(
             "第 ${current.id} 次连接：蓝牙地址来源 ${bluetooth.source}，deviceId ${config.deviceId.take(4)}…，" +
                 "画布 ${display.width}x${display.height}@${display.fps} dpi ${display.dpi}（界面大小 ${settings.uiScalePercent}%）GOP ${display.gop}" +
                 "（全屏${if (DisplayArea.activeFullScreen) "开" else "关，让出底部导航栏 ${DisplayArea.navigationBarHeight(app)} 像素"}），控制端口 $port，" +
-                "已配对手机 ${trustStore.peerCount} 台，USB 授权宽限 ${grace}ms",
+                "已配对手机 ${trustStore.peerCount} 台",
         )
         Log.i(TAG, "第 ${current.id} 次连接的清晰度：${clarity.key}，声明码率 ${VideoClarity.describe(config.display.bitrate)}")
         Log.i(TAG, "第 ${current.id} 次连接的声音设置：${audio ?: "关（不声明扬声器）"}")
@@ -451,7 +450,6 @@ class ConnectionController(
         val id: Int,
         val identity: IdentityAssets,
         val config: ReceiverConfig,
-        val permissionGraceMs: Long,
     ) {
         val sink = ForwardingSink()
 
@@ -594,7 +592,8 @@ class ConnectionController(
         val wiredConfig = WiredSessionConfig(
             carInfo = carInfo,
             carAddress = carAddress(),
-            timeouts = WiredTimeouts(permissionGraceMs = current.permissionGraceMs),
+            timeouts = WiredTimeouts(permissionGraceMs = UsbAutoConnectPolicy.PERMISSION_GRACE_MS),
+            usbPermissionHistory = UsbAutoConnect.permissionHistory(app, settings),
             vpnSessionName = tuning.vpnSessionName,
             vpnConfigureIntent = AppIntents.openApp(app),
         )

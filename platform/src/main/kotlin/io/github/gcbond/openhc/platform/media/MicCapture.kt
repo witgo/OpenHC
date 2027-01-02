@@ -11,7 +11,7 @@ import java.io.Closeable
 
 /**
  * 车机麦克风采集：AudioRecord 单声道 16 位。音源优先 `VOICE_COMMUNICATION`（系统按通话处理，常自带回声消除），
- * 开不了时退到 `VOICE_RECOGNITION`（绕过通话处理，有的车机在电话状态下只有它没被静音），再退到 `MIC`；
+ * 构造或开始录音失败时退到 `VOICE_RECOGNITION`（绕过通话处理，有的车机在电话状态下只有它没被静音），再退到 `MIC`；
  * 系统有回声消除（AcousticEchoCanceler）、降噪（NoiseSuppressor）就打开。
  *
  * 每 20ms 经 [Sink] 交出一块 [Format] 格式的 PCM（16 位小端交错）。设备开不了要的采样率时，按 [CAPTURE_RATES]
@@ -110,7 +110,14 @@ class MicCapture(
         fun onEvent(event: Event)
     }
 
-    private class Opened(val record: AudioRecord, val source: String, val rate: Int, val bufferBytes: Int)
+    private class Started(
+        val record: AudioRecord,
+        val source: String,
+        val rate: Int,
+        val bufferBytes: Int,
+        val echoCanceler: Boolean?,
+        val noiseSuppressor: Boolean?,
+    )
 
     private val lock = Any()
 
@@ -133,23 +140,9 @@ class MicCapture(
             started = true
             if (closed) return false
         }
-        val opened = open() ?: return false
-        val rec = opened.record
-        val echoState = enableEchoCanceler(rec.audioSessionId)
-        val noiseState = enableNoiseSuppressor(rec.audioSessionId)
-        try {
-            rec.startRecording()
-        } catch (e: RuntimeException) {
-            releaseAll(rec)
-            notify(Event.OpenFailed("开始录音失败：${e.javaClass.simpleName}：${e.message}"))
-            return false
-        }
-        if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-            releaseAll(rec)
-            notify(Event.OpenFailed("开始录音后状态不对（多半被别的应用占着）"))
-            return false
-        }
-        val worker = Thread({ loop(rec, opened.rate) }, "OpenHC-MicCapture")
+        val started = openAndStart() ?: return false
+        val rec = started.record
+        val worker = Thread({ loop(rec, started.rate) }, "OpenHC-MicCapture")
         val accepted = try {
             synchronized(lock) {
                 if (closed) {
@@ -182,7 +175,16 @@ class MicCapture(
             return false
         }
         if (synchronized(lock) { !closed }) {
-            notify(Event.Opened(opened.source, opened.rate, opened.bufferBytes, echoState, noiseState, format.channels))
+            notify(
+                Event.Opened(
+                    started.source,
+                    started.rate,
+                    started.bufferBytes,
+                    started.echoCanceler,
+                    started.noiseSuppressor,
+                    format.channels,
+                ),
+            )
         }
         return true
     }
@@ -217,16 +219,16 @@ class MicCapture(
 
     // 权限由调用方事先检查；没有权限时构造或开始录音会抛异常，下面按开不了处理。
     @SuppressLint("MissingPermission")
-    private fun open(): Opened? {
+    private fun openAndStart(): Started? {
         val failures = ArrayList<String>()
         for ((source, sourceName) in SOURCES) {
-            for (rate in (listOf(format.sampleRate) + CAPTURE_RATES).distinct()) {
+            for (rate in captureRates(format.sampleRate)) {
                 val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                 if (minimum <= 0) {
                     failures += "${rate}Hz 不支持"
                     continue
                 }
-                val bufferBytes = maxOf(minimum, rate / CHUNKS_PER_SECOND * BYTES_PER_SAMPLE * BUFFER_CHUNKS)
+                val bufferBytes = recordBufferBytes(rate, minimum)
                 val rec = try {
                     AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufferBytes)
                 } catch (e: IllegalArgumentException) {
@@ -236,9 +238,29 @@ class MicCapture(
                     notify(Event.OpenFailed("没有录音权限"))
                     return null
                 }
-                if (rec.state == AudioRecord.STATE_INITIALIZED) return Opened(rec, sourceName, rate, bufferBytes)
-                rec.release()
-                failures += "$sourceName ${rate}Hz 初始化失败"
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    rec.release()
+                    failures += "$sourceName ${rate}Hz 初始化失败"
+                    continue
+                }
+                try {
+                    rec.startRecording()
+                } catch (e: RuntimeException) {
+                    rec.release()
+                    failures += "$sourceName ${rate}Hz 开始录音失败：${e.javaClass.simpleName}：${e.message}"
+                    continue
+                }
+                // 有的车机 VOICE_COMMUNICATION 能初始化，但开始录音时返回失败、状态停在 STOPPED。
+                // 只认初始化成功会让整个麦克风一直不可用；这里必须真的开始录了才选它。
+                if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    rec.release()
+                    failures += "$sourceName ${rate}Hz 开始录音后状态不对"
+                    continue
+                }
+                // 开始录音后再开音效：先开回声消除/降噪再开始，个别车机的 startRecording 会失败。
+                val echoState = enableEchoCanceler(rec.audioSessionId)
+                val noiseState = enableNoiseSuppressor(rec.audioSessionId)
+                return Started(rec, sourceName, rate, bufferBytes, echoState, noiseState)
             }
         }
         notify(Event.OpenFailed(failures.joinToString("；")))
@@ -375,10 +397,18 @@ class MicCapture(
 
     companion object {
         const val CHUNKS_PER_SECOND = 50
-        private const val BYTES_PER_SAMPLE = 2
+        internal const val BYTES_PER_SAMPLE = 2
 
         /** 开不了要的采样率时依次试的采样率。 */
         val CAPTURE_RATES = listOf(48_000, 16_000, 44_100, 32_000, 8_000)
+
+        /** 依次试的采样率：要的优先，之后按 [CAPTURE_RATES]；[MicSelfTest] 也用这个顺序。 */
+        fun captureRates(preferredSampleRate: Int): List<Int> =
+            (listOf(preferredSampleRate) + CAPTURE_RATES).distinct()
+
+        /** 按采样率换算 AudioRecord 缓冲，至少 [minimumBytes]；自检与实际采集共用。 */
+        internal fun recordBufferBytes(rate: Int, minimumBytes: Int): Int =
+            maxOf(minimumBytes, rate / CHUNKS_PER_SECOND * BYTES_PER_SAMPLE * BUFFER_CHUNKS)
 
         internal val SOURCES = listOf(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION to "VOICE_COMMUNICATION",

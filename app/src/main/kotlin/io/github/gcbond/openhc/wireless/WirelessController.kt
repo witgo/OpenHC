@@ -1053,6 +1053,7 @@ class WirelessController(
         val audio: AudioOutput = AudioOutput(
             app, tuning.audioIdBase + id,
             wireless = true,
+            directLink = directGroup,
             mediaFocusChanged = { held -> MediaKeys.mediaFocus(keys, held) },
         ) { change -> runner.submit { bridge.sendAudioFocus(change) } }
         /**

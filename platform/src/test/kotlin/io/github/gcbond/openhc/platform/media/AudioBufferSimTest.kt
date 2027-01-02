@@ -115,6 +115,23 @@ class AudioBufferSimTest {
     private val old = AudioTuning().withCushion(300, keepLate = false)
     private val keepLate = AudioTuning().withCushion(300, keepLate = true)
 
+    /**
+     * 手机约每 300ms 送一批声音时，100ms 直连缓冲也把起播门槛降到 230ms；
+     * 2027-01 的实车日志里 100ms 在开场连续放空两次，300ms 没有。这个对比把默认值钉在 300ms。
+     */
+    @Test
+    fun directLinkHundredMillisecondCushionIsLessStableThanThreeHundred() {
+        val userDelay = AudioTuning(extraDelayMillis = 50)
+        val direct100 = userDelay.withCushion(100, keepLate = true)
+        val direct300 = userDelay.withCushion(300, keepLate = true)
+        val stalls = listOf(5_000 to 330, 10_000 to 355)
+        val with100 = simulate(direct100, stalls, 15_000, startBurstMillis = 500)
+        val with300 = simulate(direct300, stalls, 15_000, startBurstMillis = 500)
+        println("直连 100ms：$with100")
+        println("直连 300ms：$with300")
+        assertTrue(with100.starvations > with300.starvations, "100ms 应比 300ms 更容易放空：$with100 → $with300")
+    }
+
     /** 实测的样子：约每 30 秒一次 330～355ms 的停顿，中间夹一次 906ms 和两次只卡声音的 500ms、1200ms。 */
     private val driveStalls = listOf(
         30_000 to 340, 60_000 to 355, 90_000 to 330, 100_000 to 500, 120_000 to 345,

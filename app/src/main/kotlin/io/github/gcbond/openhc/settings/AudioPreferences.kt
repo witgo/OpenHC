@@ -50,6 +50,18 @@ class AudioPreferences(context: Context) {
         get() = prefs.getInt(KEY_DELAY, 0).takeIf { it in DELAY_CHOICES } ?: 0
         set(value) = prefs.edit { putInt(KEY_DELAY, if (value in DELAY_CHOICES) value else 0) }
 
+    /**
+     * 5 GHz 直连时音乐、导航额外垫的毫秒数。默认 300，可在设置里选 100/200 做低延迟试验；
+     * 其它无线方式固定 [OTHER_WIRELESS_CUSHION_MILLIS]。实车日志里 100 会让起播门槛从 430ms 降到 230ms，
+     * 手机按约 300ms 一批送声音时开场会连续放空，所以不把它当默认值。
+     */
+    var directCushionMillis: Int
+        get() = prefs.getInt(KEY_DIRECT_CUSHION, DEFAULT_DIRECT_CUSHION_MILLIS)
+            .takeIf { it in DIRECT_CUSHION_CHOICES } ?: DEFAULT_DIRECT_CUSHION_MILLIS
+        set(value) = prefs.edit {
+            putInt(KEY_DIRECT_CUSHION, if (value in DIRECT_CUSHION_CHOICES) value else DEFAULT_DIRECT_CUSHION_MILLIS)
+        }
+
     /** 调试：安卓 8.0 起向系统要低延迟的输出路径。默认开；关掉用来对比延迟。 */
     var lowLatency: Boolean
         get() = prefs.getBoolean(KEY_LOW_LATENCY, true)
@@ -145,6 +157,10 @@ class AudioPreferences(context: Context) {
         null
     }
 
+    /** 这次无线连接音乐、导航额外垫的毫秒数：5 GHz 直连用设置，其它无线方式保持原来的 300ms。 */
+    fun wirelessCushionMillis(directLink: Boolean): Int =
+        if (directLink) directCushionMillis else OTHER_WIRELESS_CUSHION_MILLIS
+
     /** 下一次连接的播放参数：缓冲默认最低，加上声音延后；音乐、导航、通话各放到哪个声道，导航增益和通话对方的声音调小多少。 */
     fun playbackTuning(): AudioTuning = AudioTuning(
         extraDelayMillis = delayMillis,
@@ -160,6 +176,15 @@ class AudioPreferences(context: Context) {
         /** 设置页给的「声音延后」档位（毫秒），0 是最低。 */
         val DELAY_CHOICES = listOf(0, 50, 100, 150, 200, 300)
 
+        /** 5 GHz 直连声音缓冲的可选档位（毫秒）；默认 [DEFAULT_DIRECT_CUSHION_MILLIS]。 */
+        val DIRECT_CUSHION_CHOICES = listOf(100, 200, 300)
+
+        /** 5 GHz 直连默认垫 300ms；100/200ms 只作为低延迟试验档位。 */
+        const val DEFAULT_DIRECT_CUSHION_MILLIS = 300
+
+        /** 车机开热点、车机自带热点等其它无线方式仍垫这么多。 */
+        const val OTHER_WIRELESS_CUSHION_MILLIS = 300
+
         /** 设置页给的「通话时对方的声音」档位：调小多少分贝，0 是原样。 */
         val CALL_QUIETER_CHOICES = listOf(0, 4, 8, 12, 16)
 
@@ -174,6 +199,7 @@ class AudioPreferences(context: Context) {
         private const val MAX_UDP_PHONES = 32
         private const val KEY_MULTI_BUS = "debug_multi_bus"
         private const val KEY_DELAY = "delay_millis"
+        private const val KEY_DIRECT_CUSHION = "direct_cushion_millis"
         private const val KEY_LOW_LATENCY = "debug_low_latency"
         private const val KEY_MEDIA_STREAM = "media_stream"
         private const val KEY_NAVIGATION_STREAM = "navigation_stream"

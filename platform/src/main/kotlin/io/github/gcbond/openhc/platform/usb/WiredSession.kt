@@ -91,7 +91,8 @@ class WiredSession(
 
     /** 当前关注的设备（设备节点路径，每次插入、每次重新枚举都会变）。 */
     private var target: String? = null
-    private var onGranted: ((UsbDevice) -> Unit)? = null
+    /** null 表示当前不在等授权；参数为 null 表示主动复查，否则是系统广播的结果。 */
+    private var checkPermission: ((Boolean?) -> Unit)? = null
     private var carInfoSent = false
 
     /** 发 carInfo 时已经存在的 USB 网卡设备，不是这次切过来的，不去碰。 */
@@ -189,7 +190,7 @@ class WiredSession(
     private fun backToWaitPhone(reason: String) {
         log(reason)
         target = null
-        onGranted = null
+        checkPermission = null
         enterPhase(Phase.WAIT_PHONE)
         setState(WiredState.WaitingForPhone)
         scanDevices()
@@ -289,44 +290,51 @@ class WiredSession(
      */
     private fun awaitPermission(device: UsbDevice, stage: UsbStage, timeoutMs: Long, granted: (UsbDevice) -> Unit) {
         val usb = usbManager ?: return
-        onGranted = granted
         val token = phaseToken
-        val graceUntil = SystemClock.uptimeMillis() + config.timeouts.permissionGraceMs
-        val check = object : Runnable {
-            override fun run() {
-                if (phaseToken != token) return
-                if (hasPermission(usb, device)) return permissionGranted(device)
-                if (SystemClock.uptimeMillis() < graceUntil) {
-                    handler?.postDelayed(this, GRACE_POLL_MS)
-                    return
+        val key = UsbPermissionTarget(device.vendorId, device.productId, stage)
+        val history = config.usbPermissionHistory
+        val grace = try {
+            if (history?.shouldWait(key) == false) 0L else config.timeouts.permissionGraceMs
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "读取 USB 授权记录失败，先等系统授权", e)
+            config.timeouts.permissionGraceMs
+        }
+        val startedAt = SystemClock.uptimeMillis()
+        val wait = UsbPermissionWait(startedAt + grace)
+        log("USB 授权（$stage）：自动授权最多等待 ${grace}ms")
+        fun check(result: Boolean?) {
+            if (stopRequested || phaseToken != token || checkPermission == null) return
+            // 安卓 13 以前别的应用也能发结果广播。只信系统对当前设备的实际授权。
+            when (wait.check(SystemClock.uptimeMillis(), hasPermission(usb, device), result)) {
+                UsbPermissionWait.Action.GRANTED -> {
+                    checkPermission = null
+                    log("已确认 USB 授权（$stage），用时 ${SystemClock.uptimeMillis() - startedAt}ms")
+                    try {
+                        history?.rememberGranted(key)
+                    } catch (e: RuntimeException) {
+                        Log.w(TAG, "保存 USB 授权记录失败，继续本次连接", e)
+                    }
+                    granted(device)
                 }
-                setState(WiredState.WaitingForUsbPermission(stage))
-                log("请求 USB 授权（$stage）")
-                try {
-                    usb.requestPermission(device, UsbCompat.permissionIntent(app, permissionAction))
-                } catch (e: RuntimeException) {
-                    end(WiredEndReason.ERROR, "请求 USB 授权失败: ${e.javaClass.simpleName}: ${e.message}")
+                UsbPermissionWait.Action.WAIT -> handler?.postDelayed({ check(null) }, GRACE_POLL_MS)
+                UsbPermissionWait.Action.REQUEST -> {
+                    // 有些车机不发拔出广播，弹框前再确认一次目标仍然插着。
+                    if (!isPresent(usb, device)) return onDetached(device)
+                    setState(WiredState.WaitingForUsbPermission(stage))
+                    log("请求 USB 授权（$stage）")
+                    try {
+                        usb.requestPermission(device, UsbCompat.permissionIntent(app, permissionAction))
+                    } catch (e: RuntimeException) {
+                        end(WiredEndReason.ERROR, "请求 USB 授权失败: ${e.javaClass.simpleName}: ${e.message}")
+                    }
                 }
+                UsbPermissionWait.Action.PENDING -> Unit // 等广播；漏发或授权尚未生效时由 poll 复查。
+                UsbPermissionWait.Action.DENIED -> end(WiredEndReason.USB_PERMISSION_DENIED)
             }
         }
-        handler?.post(check)
+        checkPermission = ::check
+        handler?.post { check(null) }
         timeout(timeoutMs) { end(WiredEndReason.USB_PERMISSION_TIMEOUT) }
-    }
-
-    private fun onPermissionResult(device: UsbDevice, granted: Boolean) {
-        if (onGranted == null || device.deviceName != target) return
-        val usb = usbManager ?: return
-        // 以系统记录的授权为准：安卓 13 以前动态注册的接收器对别的应用开放，广播里的「已授权」可能是伪造的。
-        when {
-            hasPermission(usb, device) -> permissionGranted(device)
-            !granted -> end(WiredEndReason.USB_PERMISSION_DENIED)
-        }
-    }
-
-    private fun permissionGranted(device: UsbDevice) {
-        val next = onGranted ?: return
-        onGranted = null
-        next(device)
     }
 
     // ---------------------------------------------------------------- 事件
@@ -339,8 +347,9 @@ class WiredSession(
             when (intent.action) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> scanDevices()
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> onDetached(device)
-                permissionAction ->
-                    onPermissionResult(device, intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false))
+                permissionAction -> if (device.deviceName == target && state is WiredState.WaitingForUsbPermission) {
+                    checkPermission?.invoke(intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false))
+                }
             }
         }
     }
@@ -382,6 +391,7 @@ class WiredSession(
         override fun run() {
             if (phase == Phase.ENDED) return
             scanDevices()
+            if (state is WiredState.WaitingForUsbPermission) checkPermission?.invoke(null)
             handler?.postDelayed(this, POLL_INTERVAL_MS)
         }
     }
@@ -391,7 +401,7 @@ class WiredSession(
     private fun end(reason: WiredEndReason, detail: String? = null) {
         if (phase == Phase.ENDED || ending) return
         ending = true
-        onGranted = null
+        checkPermission = null
         handler?.removeCallbacksAndMessages(null)
         unregisterReceiver()
         // 顺序要紧：先等搬运线程退出，再关 USB 连接和 TUN，最后解除 VPN 服务绑定并允许下一次会话。

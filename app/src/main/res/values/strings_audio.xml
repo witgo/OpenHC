@@ -8,6 +8,9 @@
     <string name="settings_audio_delay_min">最低</string>
     <string name="settings_audio_delay_plus">+%1$d ms</string>
     <string name="settings_audio_delay_hint">声音比画面早（口型对不上）时往上调，声音整体往后挪。下次连接生效。</string>
+    <string name="settings_audio_direct_cushion">5 GHz 直连声音缓冲</string>
+    <string name="settings_audio_direct_cushion_ms">%1$d ms</string>
+    <string name="settings_audio_direct_cushion_hint">只影响「5 GHz 直连」的音乐和导航；其它无线方式固定 300ms。默认 300ms；100/200ms 声音更跟手，但车机 WiFi 扫描或蓝牙正忙时更容易短顿，出现短顿就调回 300ms。下次连接生效。</string>
     <string name="settings_audio_call_stream">通话声道</string>
     <string name="settings_audio_call_stream_hint">一般留「自动」。音乐有声音、打电话却听不到对方时，试试放音乐的那个号（一般是 3 号），点「试听」确认。下次连接生效。</string>
     <string name="settings_audio_call_quieter">通话时对方的声音</string>

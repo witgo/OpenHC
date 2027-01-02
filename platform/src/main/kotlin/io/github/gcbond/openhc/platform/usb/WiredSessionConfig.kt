@@ -15,6 +15,7 @@ import java.net.Inet4Address
  * @param vpnSessionName 系统 VPN 通知和设置里显示的名字。
  * @param vpnConfigureIntent 用户在系统 VPN 设置里点本连接时打开的界面；不需要时为 null。
  * @param carMac 车机这一端在 USB 网卡上的 MAC；null 表示用 [EthernetEndpoint.DEFAULT_CAR_MAC]。
+ * @param usbPermissionHistory 有线授权记录，用于判定本次是否先等系统自动授权。为空时沿用固定等待时间。
  */
 class WiredSessionConfig(
     carInfo: ByteArray,
@@ -25,6 +26,7 @@ class WiredSessionConfig(
     val vpnSessionName: String = DEFAULT_VPN_SESSION_NAME,
     val vpnConfigureIntent: PendingIntent? = null,
     carMac: ByteArray? = null,
+    val usbPermissionHistory: UsbPermissionHistory? = null,
 ) {
     /** 副本，调用方之后改原数组不影响会话。 */
     val carInfo: ByteArray = carInfo.copyOf()
@@ -83,9 +85,7 @@ class WiredTimeouts(
     /** 等用户点 USB 网卡的授权框。 */
     val usbNetworkPermissionMs: Long = 30_000,
     /**
-     * 没有授权时先等这么久，看系统会不会自动授权，再弹授权框。只有应用在清单里给手机声明了 USB 设备过滤器、
-     * 用户勾过「默认使用」，系统才会自动授权，而且比设备接入广播晚几十到一百多毫秒（实测），
-     * 那时设成 800 左右能免掉一个多余的授权框；没声明过滤器时等也白等，所以默认 0。
+     * 等系统按「默认使用」自动授权的上限，期间查到权限就继续。未声明 USB 过滤器的调用方默认不等。
      */
     val permissionGraceMs: Long = 0,
     /** 建 TUN 的上限。 */

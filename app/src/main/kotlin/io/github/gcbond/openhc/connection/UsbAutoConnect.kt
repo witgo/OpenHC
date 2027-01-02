@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import io.github.gcbond.openhc.MainActivity
 import io.github.gcbond.openhc.platform.log.Log
+import io.github.gcbond.openhc.settings.AppSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,8 +22,7 @@ import kotlinx.coroutines.flow.update
  * - 「默认使用」按设备的完整属性记：手机的普通状态和 USB 网卡状态各要勾一次，换手机要重新勾。
  * - 开关关着时过滤器别名停用：系统不再认为 OpenHC 能处理这种设备，插线不会拉起应用，框里也没有「默认使用」。
  *   停用组件不会清掉系统里已存的「默认使用」（只有卸载会清），再打开开关就恢复零点击，不用重新勾。
- * - 系统先发设备接入广播、再按「默认使用」授权，前后差几十到一百多毫秒：开着时有线会话先等一会儿再自己弹授权框，
- *   见 [UsbAutoConnectPolicy]。
+ * - 部分车机收到接入广播几秒后才能查到自动授权。见 [UsbAutoConnectPolicy]。
  */
 internal object UsbAutoConnect {
 
@@ -30,6 +30,20 @@ internal object UsbAutoConnect {
 
     /** 每切换一次加一：界面上依赖这个开关的说明据此重读 [isEnabled]。 */
     val changes: StateFlow<Int> = mutableChanges.asStateFlow()
+
+    /** 私有记录跨进程重启保留。首次写入在有线工作线程同步落盘，避免车机熄火时还没写完。 */
+    fun permissionHistory(context: Context, settings: AppSettings): UsbAutoConnectPolicy {
+        val prefs by lazy { context.getSharedPreferences("openhc-usb-permissions", Context.MODE_PRIVATE) }
+        return UsbAutoConnectPolicy(
+            enabled = { isEnabled(context) },
+            attachAccepted = { settings.usbAttachAccepted },
+            saved = { prefs.getBoolean(it, false) },
+            historyEmpty = { prefs.all.isEmpty() },
+            save = { key ->
+                if (!prefs.edit().putBoolean(key, true).commit()) Log.w(TAG, "未能保存 USB 授权记录")
+            },
+        )
+    }
 
     fun isEnabled(context: Context): Boolean = try {
         context.packageManager.getComponentEnabledSetting(component(context)) ==
@@ -60,20 +74,4 @@ internal object UsbAutoConnect {
 
     private const val ALIAS_SIMPLE_NAME = ".UsbAttachAlias"
     private const val TAG = "OpenHC-Connection"
-}
-
-/** 「插线时不再弹窗」相关的判定。纯逻辑。 */
-object UsbAutoConnectPolicy {
-    /**
-     * 有线会话发现手机还没授权时，先等这么久看系统会不会按「默认使用」自动授权，再自己弹授权框：
-     * 系统的自动授权比设备接入广播晚几十到一百多毫秒（实测），等一下能免掉一个多余的框。
-     */
-    const val PERMISSION_GRACE_MS = 800L
-
-    /**
-     * 等系统自动授权的时长。只有开关开着（过滤器启用）、而且应用被插线拉起过（用户在系统框里同意过用 OpenHC 打开手机）
-     * 时系统才可能自动授权，否则等也白等。
-     */
-    fun permissionGraceMs(enabled: Boolean, attachAccepted: Boolean): Long =
-        if (enabled && attachAccepted) PERMISSION_GRACE_MS else 0L
 }

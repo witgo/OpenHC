@@ -120,7 +120,7 @@ class AudioFocusPolicyTest {
     }
 
     @Test
-    fun permanentLossStopsUntilThePhoneAsksAgain() {
+    fun permanentLossRetriesFourTimesThenStops() {
         val policy = AudioFocusPolicy(systemDucks = true)
         policy.granted(policy.phoneRequested(media, 0), 0)
         policy.soundStarted(media, 0)
@@ -129,12 +129,164 @@ class AudioFocusPolicyTest {
             policy.focusChanged(media, Change.LOSS, 100),
         )
         assertEquals(emptyList(), policy.focusChanged(media, Change.GAIN, 200), "已经放掉的申请，过时的回调不理会")
-        assertEquals(emptyList(), policy.onTick(60_000), "一直静音，不自己抢回来")
-        assertEquals(listOf(Command.Request(media, Gain.GAIN)), policy.phoneRequested(media, 70_000))
+        var at = 1_100L
+        assertEquals(at, policy.nextDeadlineMillis, "长期失去后 1 秒开始自动恢复")
+        assertEquals(emptyList(), policy.onTick(at - 1))
+        for (i in AudioFocusPolicy.MEDIA_RECOVERY_DELAYS.indices) {
+            assertEquals(
+                listOf(Command.Request(media, Gain.GAIN, recoveryAttempt = i + 1)),
+                policy.onTick(at).filterIsInstance<Command.Request>(),
+                "第 ${i + 1} 次自动恢复",
+            )
+            policy.requestResult(media, Result.FAILED, at)
+            if (i + 1 < AudioFocusPolicy.MEDIA_RECOVERY_DELAYS.size) {
+                at += AudioFocusPolicy.MEDIA_RECOVERY_DELAYS[i + 1]
+                assertEquals(at, policy.nextDeadlineMillis, "失败后等 ${AudioFocusPolicy.MEDIA_RECOVERY_DELAYS[i + 1]}ms 再试")
+            } else {
+                assertNull(policy.nextDeadlineMillis, "试满 4 次就不再自动申请")
+            }
+        }
+        assertEquals(emptyList(), policy.onTick(500_000), "次数用完后不会自己再抢")
+        assertEquals(listOf(Command.Request(media, Gain.GAIN)), policy.phoneRequested(media, 500_001), "手机再要时照常申请")
         assertEquals(
             listOf(Command.Volume(media, Level.NORMAL), Command.NotifyPhone(PhoneChange.GAINED)),
-            policy.requestResult(media, Result.GRANTED, 70_000),
+            policy.requestResult(media, Result.GRANTED, 500_001),
         )
+    }
+
+    @Test
+    fun automaticRecoveryIsMarkedInTheFocusLog() {
+        assertEquals(
+            "申请媒体焦点（长期，自动恢复第 1/4 次）",
+            Command.Request(media, Gain.GAIN, recoveryAttempt = 1).toString(),
+        )
+        assertEquals("申请媒体焦点（长期）", Command.Request(media, Gain.GAIN).toString())
+    }
+
+    @Test
+    fun phoneAbandoningCancelsPendingMediaRecovery() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.focusChanged(media, Change.LOSS, 100)
+        assertEquals(1_100, policy.nextDeadlineMillis)
+        policy.phoneAbandoned(media, 500)
+        assertNull(policy.nextDeadlineMillis)
+        assertEquals(emptyList(), policy.onTick(1_100), "手机已经放弃，不再恢复")
+    }
+
+    @Test
+    fun enteringACallCancelsPendingMediaRecovery() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.focusChanged(media, Change.LOSS, 100)
+        policy.callStateChanged(AudioFocusPolicy.CallPhase.ACTIVE, 500)
+        assertEquals(
+            emptyList(),
+            policy.onTick(1_100).filterIsInstance<Command.Request>().filter { it.usage == media },
+            "通话中不能自动恢复媒体焦点",
+        )
+    }
+
+    @Test
+    fun aPhoneRequestDuringRecoveryReplacesTheTimerAndResetsItsAttempts() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.focusChanged(media, Change.LOSS, 100)
+        assertEquals(listOf(Command.Request(media, Gain.GAIN)), policy.phoneRequested(media, 500))
+        policy.requestResult(media, Result.FAILED, 500)
+        assertNull(policy.nextDeadlineMillis, "手机自己重新要过之后，失败也不再按旧的自动恢复序列继续")
+    }
+
+    @Test
+    fun aSuccessfulRecoveryKeepsTheAttemptBudgetUntilItStaysStable() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.focusChanged(media, Change.LOSS, 100)
+        assertEquals(listOf(Command.Request(media, Gain.GAIN, recoveryAttempt = 1)), policy.onTick(1_100))
+        assertEquals(
+            listOf(Command.Volume(media, Level.NORMAL), Command.NotifyPhone(PhoneChange.GAINED)),
+            policy.requestResult(media, Result.GRANTED, 1_100),
+        )
+        assertEquals(
+            1_100 + AudioFocusPolicy.MEDIA_RECOVERY_STABLE_MILLIS,
+            policy.nextDeadlineMillis,
+            "自动恢复拿到焦点后先等稳定期，不马上把次数清零",
+        )
+        policy.focusChanged(media, Change.LOSS, 2_000)
+        assertEquals(5_000, policy.nextDeadlineMillis, "稳定前又丢失，下一次用掉第二轮额度，再等 3 秒")
+        assertEquals(
+            listOf(Command.Request(media, Gain.GAIN, recoveryAttempt = 2)),
+            policy.onTick(5_000),
+        )
+    }
+
+    @Test
+    fun aStableRecoveryStartsAFreshSequenceAfterSixtySeconds() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.focusChanged(media, Change.LOSS, 100)
+        policy.onTick(1_100)
+        policy.requestResult(media, Result.GRANTED, 1_100)
+        val stableAt = 1_100 + AudioFocusPolicy.MEDIA_RECOVERY_STABLE_MILLIS
+        assertEquals(stableAt, policy.nextDeadlineMillis)
+        assertEquals(emptyList(), policy.onTick(stableAt - 1))
+        assertEquals(emptyList(), policy.onTick(stableAt), "稳定期内没有再丢失，次数清零")
+        assertNull(policy.nextDeadlineMillis)
+
+        policy.focusChanged(media, Change.LOSS, stableAt + 100)
+        assertEquals(stableAt + 1_100, policy.nextDeadlineMillis, "稳定后再丢，重新从 1 秒开始")
+        assertEquals(
+            listOf(Command.Request(media, Gain.GAIN, recoveryAttempt = 1)),
+            policy.onTick(stableAt + 1_100),
+        )
+    }
+
+    @Test
+    fun repeatedlyRegainingAndLosingUsesTheSameFourAttemptBudget() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.focusChanged(media, Change.LOSS, 100)
+        var at = 1_100L
+        for (i in AudioFocusPolicy.MEDIA_RECOVERY_DELAYS.indices) {
+            assertEquals(
+                listOf(Command.Request(media, Gain.GAIN, recoveryAttempt = i + 1)),
+                policy.onTick(at).filterIsInstance<Command.Request>(),
+                "第 ${i + 1} 次抢回",
+            )
+            policy.requestResult(media, Result.GRANTED, at)
+            policy.focusChanged(media, Change.LOSS, at + 100)
+            if (i + 1 < AudioFocusPolicy.MEDIA_RECOVERY_DELAYS.size) {
+                val next = at + 100 + AudioFocusPolicy.MEDIA_RECOVERY_DELAYS[i + 1]
+                assertEquals(next, policy.nextDeadlineMillis, "抢回后很快又丢，继续用下一档间隔")
+                at = next
+            } else {
+                assertNull(policy.nextDeadlineMillis, "四次都已经用掉，不再自动抢")
+                assertEquals(
+                    emptyList(),
+                    policy.onTick(at + AudioFocusPolicy.MEDIA_RECOVERY_STABLE_MILLIS + 200_000)
+                        .filterIsInstance<Command.Request>(),
+                    "没有稳定过就不恢复额度",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun transientLossAndDelayedGrantDoNotStartMediaRecovery() {
+        val transient = AudioFocusPolicy(systemDucks = true)
+        transient.granted(transient.phoneRequested(media, 0), 0)
+        transient.focusChanged(media, Change.LOSS_TRANSIENT, 100)
+        assertNull(transient.nextDeadlineMillis, "暂时失去等系统 GAIN，不主动重试")
+
+        val delayed = AudioFocusPolicy(systemDucks = true)
+        delayed.phoneRequested(media, 0)
+        delayed.requestResult(media, Result.DELAYED, 1)
+        assertNull(delayed.nextDeadlineMillis, "等待系统授予时也不主动重试")
+
+        val refused = AudioFocusPolicy(systemDucks = true)
+        refused.phoneRequested(media, 0)
+        refused.requestResult(media, Result.FAILED, 1)
+        assertNull(refused.nextDeadlineMillis, "初次申请被拒仍维持旧行为，不自动尝试")
     }
 
     @Test

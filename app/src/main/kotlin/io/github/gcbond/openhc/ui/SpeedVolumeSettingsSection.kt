@@ -161,8 +161,10 @@ internal fun SpeedVolumeSettingsSection() {
             )
             ActionButton(
                 stringResource(if (probeBusy) R.string.settings_speed_probe_running else R.string.settings_speed_probe_button),
-                enabled = !probeBusy,
+                // 试读和授权共用本机 ADB；同时跑会一边请求授权、一边拿着旧的未授权结果等定位，界面前后矛盾。
+                enabled = !probeBusy && !adbBusy,
                 onClick = {
+                    if (probeBusy || adbBusy) return@ActionButton
                     probeBusy = true
                     probeNote = null
                     Thread({
@@ -180,8 +182,9 @@ internal fun SpeedVolumeSettingsSection() {
             RowHeader(stringResource(R.string.settings_speed_adb), stringResource(R.string.settings_speed_adb_hint))
             ActionButton(
                 stringResource(if (adbBusy) R.string.settings_speed_adb_busy else R.string.settings_speed_adb_button),
-                enabled = !adbBusy,
+                enabled = !adbBusy && !probeBusy,
                 onClick = {
+                    if (adbBusy || probeBusy) return@ActionButton
                     adbBusy = true
                     adbNote = null
                     Thread({

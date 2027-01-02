@@ -56,7 +56,7 @@ import java.util.Date
 import kotlin.math.roundToInt
 
 /**
- * 设置页「声音（试验）」一组：总开关、声音延后、导航声道、音乐声道和通话声道（带试听）、通话时对方的声音、
+ * 设置页「声音（试验）」一组：总开关、声音延后、5 GHz 直连声音缓冲、导航声道、音乐声道和通话声道（带试听）、通话时对方的声音、
  * 已自动改用 AAC 的手机（可以恢复）。
  * 改动在下次连接时生效。
  */
@@ -76,6 +76,7 @@ internal fun AudioSettingsSection() {
     }
     var enabled by remember(settings.loaded) { mutableStateOf(audio.enabled) }
     var delay by remember(settings.loaded) { mutableIntStateOf(audio.delayMillis) }
+    var directCushion by remember(settings.loaded) { mutableIntStateOf(prefs.directCushionMillis) }
     var navigationStream by remember(settings.loaded) { mutableIntStateOf(audio.navigationStream) }
     var navigationGain by remember(settings.loaded) { mutableIntStateOf(audio.navigationGainDb) }
     var mediaStream by remember(settings.loaded) { mutableIntStateOf(audio.mediaStream) }
@@ -118,6 +119,17 @@ internal fun AudioSettingsSection() {
         ) { index ->
             delay = delays[index]
             prefs.delayMillis = delays[index]
+        }
+        val directCushions = AudioPreferences.DIRECT_CUSHION_CHOICES
+        ChoiceRow(
+            title = stringResource(R.string.settings_audio_direct_cushion),
+            summary = stringResource(R.string.settings_audio_direct_cushion_summary),
+            options = directCushions.map { stringResource(R.string.settings_audio_direct_cushion_ms, it) },
+            selected = directCushions.indexOf(directCushion),
+            description = stringResource(R.string.settings_audio_direct_cushion_hint),
+        ) { index ->
+            directCushion = directCushions[index]
+            prefs.directCushionMillis = directCushions[index]
         }
         StreamRow(
             title = stringResource(R.string.settings_audio_navigation_stream),

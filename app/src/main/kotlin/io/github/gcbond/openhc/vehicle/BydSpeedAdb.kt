@@ -2,14 +2,10 @@ package io.github.gcbond.openhc.vehicle
 
 import android.content.Context
 import io.github.gcbond.openhc.AdbRuntimeConfig
+import io.github.gcbond.openhc.adb.LocalAdb
+import io.github.gcbond.openhc.adb.LocalAdbResult
 import io.github.gcbond.openhc.core.common.adb.AdbClient
 import io.github.gcbond.openhc.platform.log.Log
-import io.github.gcbond.openhc.wifi.LocalAdbRunner
-import java.io.BufferedInputStream
-import java.io.IOException
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.util.Locale
 
 /** 一次读取车辆总线的结果。没有 ADB 授权、adbd 没开都只是“没读到”，不是异常。 */
@@ -77,103 +73,28 @@ internal object BydSpeedAdb {
 
     fun read(context: Context, mayAsk: Boolean = false): BydSpeedReading {
         val app = context.applicationContext ?: context
-        val keys = try {
-            LocalAdbRunner.loadKeys(app)
-        } catch (e: Exception) {
-            val failed = BydSpeedReading(BydSpeedStatus.FAILED, detail = "ADB 钥匙不可用")
-            if (mayAsk) Log.i(TAG, "设置页读取车辆总线：${failed.forLog()}")
-            return failed
+        val adb = LocalAdb(app, if (mayAsk) ASK_TUNING else POLL_TUNING, TAG)
+        val readSpeed: (AdbClient) -> BydSpeedReading = { client ->
+            val kmh = BydSpeedReply.kmh(client.shell(SPEED_COMMAND))
+            BydSpeedReading(BydSpeedStatus.READY, kmh, if (kmh == null) "输出里没有可用的轮速" else null)
         }
-        val reading = if (mayAsk) {
-            ask(keys, app, ASK_TUNING)
+        val outcome = if (mayAsk) {
+            adb.ask(
+                command = readSpeed,
+                onPrompt = { Log.i(TAG, "已向车机请求 ADB 授权，等待车主点「允许」") },
+            )
         } else {
-            once(keys, app, SPEED_COMMAND, mayAsk = false, tuning = POLL_TUNING)
+            adb.once(readSpeed)
+        }
+        val reading = when (outcome) {
+            is LocalAdbResult.Ready -> outcome.value
+            LocalAdbResult.AdbOff -> BydSpeedReading(BydSpeedStatus.ADB_OFF)
+            LocalAdbResult.NotApproved -> BydSpeedReading(BydSpeedStatus.NOT_APPROVED)
+            LocalAdbResult.TlsOnly -> BydSpeedReading(BydSpeedStatus.TLS_ONLY)
+            is LocalAdbResult.Failed -> BydSpeedReading(BydSpeedStatus.FAILED, detail = outcome.detail)
         }
         // 自动轮询不写这条（状态变化由随速监控记），只有设置页按钮的主动读取才记结果。
         if (mayAsk) Log.i(TAG, "设置页读取车辆总线：${reading.forLog()}")
         return reading
-    }
-
-    /** 只用于设置页按钮：车机不认钥匙时发一次公钥让系统弹授权框，等车主点允许后重连确认。 */
-    private fun ask(keys: java.security.KeyPair, app: Context, tuning: AdbRuntimeConfig): BydSpeedReading {
-        val prompt = open(tuning) ?: return BydSpeedReading(BydSpeedStatus.ADB_OFF)
-        try {
-            val first = runOn(prompt, keys, SPEED_COMMAND, mayAsk = true, tuning = tuning)
-            if (first.status != BydSpeedStatus.NOT_APPROVED) return first
-            Log.i(TAG, "已向车机请求 ADB 授权，等待车主点「允许」")
-            val deadline = System.currentTimeMillis() + tuning.approvalTimeoutMs
-            while (System.currentTimeMillis() < deadline) {
-                try {
-                    Thread.sleep(tuning.approvalPollMs)
-                } catch (e: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return BydSpeedReading(BydSpeedStatus.FAILED, detail = "等待授权被中断")
-                }
-                val result = once(keys, app, SPEED_COMMAND, mayAsk = false, tuning = tuning)
-                if (result.status != BydSpeedStatus.NOT_APPROVED) return result
-            }
-            return BydSpeedReading(BydSpeedStatus.NOT_APPROVED)
-        } finally {
-            prompt.close()
-        }
-    }
-
-    private fun once(
-        keys: java.security.KeyPair,
-        app: Context,
-        command: String,
-        mayAsk: Boolean,
-        tuning: AdbRuntimeConfig,
-    ): BydSpeedReading {
-        val socket = open(tuning) ?: return BydSpeedReading(BydSpeedStatus.ADB_OFF)
-        return socket.use { runOn(it, keys, command, mayAsk, tuning) }
-    }
-
-    private fun open(tuning: AdbRuntimeConfig): Socket? {
-        val socket = Socket()
-        return try {
-            socket.connect(
-                InetSocketAddress(InetAddress.getByName(tuning.host), tuning.port),
-                tuning.connectTimeoutMs,
-            )
-            socket
-        } catch (e: IOException) {
-            socket.close()
-            null
-        } catch (e: RuntimeException) {
-            socket.close()
-            null
-        }
-    }
-
-    private fun runOn(
-        socket: Socket,
-        keys: java.security.KeyPair,
-        command: String,
-        mayAsk: Boolean,
-        tuning: AdbRuntimeConfig,
-    ): BydSpeedReading = try {
-        socket.tcpNoDelay = true
-        socket.soTimeout = tuning.handshakeTimeoutMs
-        val client = AdbClient(
-            BufferedInputStream(socket.getInputStream()),
-            socket.getOutputStream(),
-            keys,
-            "OpenHC",
-        )
-        when (client.connect(mayAsk)) {
-            AdbClient.Access.READY -> {
-                socket.soTimeout = tuning.commandTimeoutMs
-                val kmh = BydSpeedReply.kmh(client.shell(command))
-                BydSpeedReading(BydSpeedStatus.READY, kmh, if (kmh == null) "输出里没有可用的轮速" else null)
-            }
-            AdbClient.Access.NOT_APPROVED -> BydSpeedReading(BydSpeedStatus.NOT_APPROVED)
-            AdbClient.Access.TLS_ONLY -> BydSpeedReading(BydSpeedStatus.TLS_ONLY)
-            AdbClient.Access.FAILED -> BydSpeedReading(BydSpeedStatus.FAILED)
-        }
-    } catch (e: IOException) {
-        BydSpeedReading(BydSpeedStatus.FAILED, detail = e.javaClass.simpleName)
-    } catch (e: RuntimeException) {
-        BydSpeedReading(BydSpeedStatus.FAILED, detail = e.javaClass.simpleName)
     }
 }

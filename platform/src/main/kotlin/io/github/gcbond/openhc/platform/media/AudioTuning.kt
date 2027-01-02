@@ -34,7 +34,7 @@ class AudioTuning(
     val trackMillis: Int = 40,
     /** 声音延后：起播门槛、削峰目标和硬上限都加这么多。 */
     val extraDelayMillis: Int = 0,
-    /** 无线垫底：和声音延后一样加在三处，由连接方式决定，不归设置管（[withCushion]）。 */
+    /** 无线垫底：和声音延后一样加在三处，由连接方式（以及 5 GHz 直连的缓冲设置）决定（[withCushion]）。 */
     val cushionMillis: Int = 0,
     /** 安卓 8.0 起向系统要低延迟的输出路径（更低版本没有这个选项，照常建）。 */
     val lowLatency: Boolean = true,

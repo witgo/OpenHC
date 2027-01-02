@@ -53,8 +53,10 @@ import java.util.concurrent.TimeUnit
 internal class AudioOutput(
     context: Context,
     private val attemptId: Int,
-    /** 无线连接：音乐和导航多垫 [WIRELESS_CUSHION_MILLIS]（[AudioTuning.withCushion]），电话、提示与语音、铃声不垫。 */
+    /** 无线连接：音乐和导航多垫无线缓冲（[AudioPreferences.wirelessCushionMillis]，[AudioTuning.withCushion]），电话、提示与语音、铃声不垫。 */
     private val wireless: Boolean = false,
+    /** 5 GHz 直连：用设置里的直连缓冲（默认 100ms）；其它无线方式保持 300ms。 */
+    private val directLink: Boolean = false,
     /** 我们是不是在替手机拿着媒体焦点，变化时在焦点线程上回调（媒体按钮会话跟着它建和关）。 */
     private val mediaFocusChanged: (Boolean) -> Unit = {},
     /** 把车机的焦点变化告诉手机（实现方投到协议线程上发）。 */
@@ -414,7 +416,7 @@ internal class AudioOutput(
         val cushioned = wireless && (usage == AudioUsage.MEDIA || usage == AudioUsage.NAVIGATION)
         // 垫了底的两路留住晚到的数据（调试构建可以用 debug.openhc.audio_legacy 切回旧做法对照）。
         val keepLate = cushioned && !DebugOverrides.legacyAudioBuffer
-        val chosen = if (cushioned) tuning.withCushion(WIRELESS_CUSHION_MILLIS, keepLate) else tuning
+        val chosen = if (cushioned) tuning.withCushion(prefs.wirelessCushionMillis(directLink), keepLate) else tuning
         val stream = Stream(key, usage, format, chosen)
         // 导航那一路按设置加增益，其余用途 gainFor 恒为 1。
         stream.player = createPlayer(stream)
@@ -571,9 +573,6 @@ internal class AudioOutput(
 
         /** 每一路每这么多包记一行统计（媒体 AAC 约 10 秒）。 */
         const val STATS_EVERY = 500L
-
-        /** 无线时音乐和导航多攒的毫秒数：车机扫描 WiFi 时投屏信道一次停 0.1～0.3 秒，留点余量。 */
-        const val WIRELESS_CUSHION_MILLIS = 300
 
         /** 同一路隔了这么久才来下一包就记一行（见 [noteGap]）：正常每包 5～21ms，网络停顿一次 100ms 以上。 */
         const val GAP_LOG_MILLIS = 150L

@@ -14,7 +14,7 @@ import kotlin.math.max
  * 采集能不能跟上实时；另外检查 AAC 编码器能否建起来并产出帧。
  *
  * 只读，不向手机发任何数据；一次最多占用 3×[DEFAULT_MILLIS_PER_SOURCE] 的麦克风。调用方在后台线程运行。
- * 自检会测全部三个音源，而真实 [MicCapture] 只会选第一个能打开的音源，所以报告单独指出「会话会先用谁」。
+ * 自检会测全部三个音源，每个音源按和真实 [MicCapture] 相同的采样率顺序试到真正开始录音为止，所以报告单独指出「会话会先用谁」。
  * 自检思路参考 HiPlay 的 HiCarMicProbe（GPL-3.0），改成结构化结果并多测了音源顺序。
  */
 class MicSelfTest internal constructor(
@@ -40,7 +40,7 @@ class MicSelfTest internal constructor(
     data class Report(
         val permitted: Boolean,
         val results: List<SourceResult>,
-        /** 真实会话会先选的音源（第一个能建起 AudioRecord 的），即使它静音；没有可用音源为 null。 */
+        /** 真实会话会先选的音源（第一个能建起并开始录音的），即使它静音；没有可用音源为 null。 */
         val sessionSource: SourceResult?,
         val aac: AacCheck,
     ) {
@@ -57,9 +57,9 @@ class MicSelfTest internal constructor(
         fun release()
     }
 
-    /** 打开第 [attempt] 个音源；打不开返回 null。真实实现按与 [MicCapture] 相同的采样率顺序回退。 */
+    /** 打开第 [attempt] 个音源、只用 [sampleRate]；打不开返回 null。试哪些采样率由 [diagnose] 决定，顺序与 [MicCapture] 相同。 */
     internal fun interface Source {
-        fun open(attempt: Int, preferredSampleRate: Int): Recorder?
+        fun open(attempt: Int, sampleRate: Int): Recorder?
     }
 
     /** 检查录音权限并运行；不修改设置，不向手机发送声音。 */
@@ -75,44 +75,71 @@ class MicSelfTest internal constructor(
         }
         val results = ArrayList<SourceResult>(MicCapture.SOURCES.size)
         val format = MicCapture.Format(DEFAULT_SAMPLE_RATE, 1)
+        val rates = MicCapture.captureRates(format.sampleRate)
         for (attempt in MicCapture.SOURCES.indices) {
-            val opened = try {
-                source.open(attempt, format.sampleRate)
-            } catch (e: SecurityException) {
-                null
-            } catch (e: RuntimeException) {
-                null
-            }
-            if (opened == null) {
-                results += SourceResult(MicCapture.SOURCES[attempt].second, false, Verdict.OPEN_FAILED, null, 0, 0)
-                continue
-            }
-            try {
-                if (!opened.start()) {
-                    results += SourceResult(opened.source, true, Verdict.OPEN_FAILED, opened.sampleRate, 0, 0)
-                    continue
-                }
-                val buffer = ByteArray(max(format.chunkBytes, opened.sampleRate / MicCapture.CHUNKS_PER_SECOND * BYTES_PER_SAMPLE))
-                val measured = measure(opened, buffer, millisPerSource)
-                if (measured == null) {
-                    results += SourceResult(opened.source, true, Verdict.NO_DATA, opened.sampleRate, 0, 0)
-                } else {
-                    results += SourceResult(
-                        opened.source,
-                        true,
-                        measured.verdict,
-                        opened.sampleRate,
-                        measured.peak,
-                        measured.percent,
-                    )
-                }
-            } finally {
-                try {
-                    opened.release()
+            var openedAtLeastOnce = false
+            var lastOpenedRate: Int? = null
+            var result: SourceResult? = null
+            for (rate in rates) {
+                val opened = try {
+                    source.open(attempt, rate)
+                } catch (e: SecurityException) {
+                    null
                 } catch (e: RuntimeException) {
-                    // 释放失败不影响已有结果。
+                    null
+                }
+                if (opened == null) continue
+                openedAtLeastOnce = true
+                lastOpenedRate = opened.sampleRate
+                val measuredResult = try {
+                    val started = try {
+                        opened.start()
+                    } catch (e: RuntimeException) {
+                        false
+                    }
+                    if (!started) {
+                        null
+                    } else {
+                        val buffer = ByteArray(
+                            max(
+                                format.chunkBytes,
+                                opened.sampleRate / MicCapture.CHUNKS_PER_SECOND * MicCapture.BYTES_PER_SAMPLE,
+                            ),
+                        )
+                        val measured = measure(opened, buffer, millisPerSource)
+                        if (measured == null) {
+                            SourceResult(opened.source, true, Verdict.NO_DATA, opened.sampleRate, 0, 0)
+                        } else {
+                            SourceResult(
+                                opened.source,
+                                true,
+                                measured.verdict,
+                                opened.sampleRate,
+                                measured.peak,
+                                measured.percent,
+                            )
+                        }
+                    }
+                } finally {
+                    try {
+                        opened.release()
+                    } catch (e: RuntimeException) {
+                        // 释放失败不影响已有结果。
+                    }
+                }
+                if (measuredResult != null) {
+                    result = measuredResult
+                    break
                 }
             }
+            results += result ?: SourceResult(
+                MicCapture.SOURCES[attempt].second,
+                openedAtLeastOnce,
+                Verdict.OPEN_FAILED,
+                lastOpenedRate,
+                0,
+                0,
+            )
         }
         val aac = try {
             aacCheck()
@@ -122,7 +149,7 @@ class MicSelfTest internal constructor(
         return Report(
             permitted = true,
             results = results,
-            sessionSource = results.firstOrNull { it.opened },
+            sessionSource = results.firstOrNull { it.opened && it.verdict != Verdict.OPEN_FAILED },
             aac = aac,
         )
     }
@@ -155,7 +182,7 @@ class MicSelfTest internal constructor(
         }
         if (reads == 0) return null
         val elapsed = ((System.nanoTime() - started) / 1_000_000).coerceAtLeast(1)
-        val expected = recorder.sampleRate.toLong() * BYTES_PER_SAMPLE * elapsed / 1_000
+        val expected = recorder.sampleRate.toLong() * MicCapture.BYTES_PER_SAMPLE * elapsed / 1_000
         val percent = (bytes * 100 / expected.coerceAtLeast(1)).toInt()
         val verdict = when {
             percent < MIN_REALTIME_PERCENT -> Verdict.SLOW
@@ -167,58 +194,55 @@ class MicSelfTest internal constructor(
 
     @SuppressLint("MissingPermission")
     private class AndroidSource : Source {
-        override fun open(attempt: Int, preferredSampleRate: Int): Recorder? {
+        override fun open(attempt: Int, rate: Int): Recorder? {
             val (audioSource, name) = MicCapture.SOURCES.getOrNull(attempt) ?: return null
-            for (rate in (listOf(preferredSampleRate) + MicCapture.CAPTURE_RATES).distinct()) {
-                val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                if (minimum <= 0) continue
-                val bufferBytes = max(minimum, rate / MicCapture.CHUNKS_PER_SECOND * BYTES_PER_SAMPLE * 4)
-                val record = try {
-                    AudioRecord(audioSource, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufferBytes)
-                } catch (e: SecurityException) {
-                    return null
-                } catch (e: IllegalArgumentException) {
-                    continue
-                }
-                if (record.state == AudioRecord.STATE_INITIALIZED) {
-                    return object : Recorder {
-                        override val source: String = name
-                        override val sampleRate: Int = rate
-                        override fun start(): Boolean {
-                            if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) return true
-                            return try {
-                                record.startRecording()
-                                record.recordingState == AudioRecord.RECORDSTATE_RECORDING
-                            } catch (e: RuntimeException) {
-                                false
-                            }
-                        }
-
-                        override fun read(into: ByteArray, length: Int): Int = try {
-                            record.read(into, 0, length)
+            val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            if (minimum <= 0) return null
+            val bufferBytes = MicCapture.recordBufferBytes(rate, minimum)
+            val record = try {
+                AudioRecord(audioSource, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufferBytes)
+            } catch (e: SecurityException) {
+                return null
+            } catch (e: IllegalArgumentException) {
+                return null
+            }
+            if (record.state == AudioRecord.STATE_INITIALIZED) {
+                return object : Recorder {
+                    override val source: String = name
+                    override val sampleRate: Int = rate
+                    override fun start(): Boolean {
+                        if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) return true
+                        return try {
+                            record.startRecording()
+                            record.recordingState == AudioRecord.RECORDSTATE_RECORDING
                         } catch (e: RuntimeException) {
-                            -1
-                        }
-
-                        override fun release() {
-                            try {
-                                record.stop()
-                            } catch (e: RuntimeException) {
-                                // 还没启动或已经停了。
-                            }
-                            record.release()
+                            false
                         }
                     }
+
+                    override fun read(into: ByteArray, length: Int): Int = try {
+                        record.read(into, 0, length)
+                    } catch (e: RuntimeException) {
+                        -1
+                    }
+
+                    override fun release() {
+                        try {
+                            record.stop()
+                        } catch (e: RuntimeException) {
+                            // 还没启动或已经停了。
+                        }
+                        record.release()
+                    }
                 }
-                record.release()
             }
+            record.release()
             return null
         }
     }
 
     private companion object {
         const val DEFAULT_SAMPLE_RATE = 16_000
-        const val BYTES_PER_SAMPLE = 2
         const val DEFAULT_MILLIS_PER_SOURCE = 2_000L
         const val MIN_REALTIME_PERCENT = 50
 
