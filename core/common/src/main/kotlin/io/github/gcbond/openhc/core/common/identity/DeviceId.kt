@@ -25,7 +25,10 @@ object DeviceId {
 
     private val UNAVAILABLE_ADDRESS = byteArrayOf(2, 0, 0, 0, 0, 0)
 
-    private val sha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+    // Android API 23 没有 ThreadLocal.withInitial；用 ThreadLocal 子类保持同样的线程隔离。
+    private val sha256 = object : ThreadLocal<MessageDigest>() {
+        override fun initialValue(): MessageDigest = MessageDigest.getInstance("SHA-256")
+    }
 
     /**
      * 由身份资产和车机蓝牙地址文本算出 64 位大写十六进制的设备 ID。

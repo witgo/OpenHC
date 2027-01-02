@@ -1,6 +1,7 @@
 package io.github.gcbond.openhc.platform.wifi
 
 import kotlin.random.Random
+import java.security.MessageDigest
 
 /** 直连组主的 MAC（写进连接串的组主 MAC）取自哪里。 */
 enum class DirectMacSource(val label: String) {
@@ -63,8 +64,36 @@ object DirectGroupRules {
 
     private fun isAlignable24(mhz: Int): Boolean = mhz in 2412..2462 && (mhz - 2412) % 5 == 0
 
-    /** 组名：系统要求 `DIRECT-` 加两个字符开头，最长 32 字节。 */
-    fun networkName(random: Random): String = "DIRECT-" + token(random, 2) + "-OpenHC"
+    /**
+     * 本应用专属的组名前缀：系统要求 `DIRECT-` 加两个字符开头，最长 32 字节。
+     *
+     * 固定前缀让进程被杀后留下的组仍能被认出是 OpenHC 建的；包名和安装范围一起参与哈希，
+     * 不会把别的投屏应用或同包名的另一个签名版本当成自己。组口令仍每次随机。
+     * 归属前缀的思路参考 HiPlay 的 P2pOwnership（GPL-3.0）。
+     */
+    fun ownershipPrefix(packageName: String, scopeId: String): String {
+        require(packageName.isNotBlank() && scopeId.isNotBlank()) { "组归属标识不能为空" }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$packageName:$scopeId".toByteArray(Charsets.UTF_8))
+        val hex = digest.take(6).joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        return "DIRECT-oh$hex-"
+    }
+
+    /** 组名：固定归属前缀加两个随机字符；系统要求 `DIRECT-` 开头，最长 32 字节。 */
+    fun networkName(prefix: String, random: Random): String {
+        require(prefix.startsWith("DIRECT-") && prefix.endsWith("-")) { "组名前缀不符合 Wi-Fi Direct 规则" }
+        return prefix + token(random, 2)
+    }
+
+    /**
+     * 这个残留组能不能当作 OpenHC 建的来回收：必须是组主，名字对得上固定前缀或上次记下的组名。
+     * 旧版随机名字 `DIRECT-xx-OpenHC` 也认一次，免得升级时把自家残留组当成外来组。
+     */
+    fun ownedGroup(name: String?, isGroupOwner: Boolean, recorded: String?, prefix: String): Boolean {
+        if (!isGroupOwner || name.isNullOrBlank()) return false
+        if (name == recorded || name.startsWith(prefix)) return true
+        return LEGACY_OWNED_NAME.matches(name)
+    }
 
     /** 口令：16 个字母数字（WPA2-PSK 要 8～63 个可打印 ASCII 字符）。 */
     fun passphrase(random: Random): String = token(random, 16)
@@ -85,4 +114,6 @@ object DirectGroupRules {
         buildString(length) { repeat(length) { append(ALPHABET[random.nextInt(ALPHABET.length)]) } }
 
     private const val ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+    private val LEGACY_OWNED_NAME = Regex("DIRECT-[A-Za-z0-9]{2}-OpenHC")
 }

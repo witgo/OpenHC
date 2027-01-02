@@ -193,7 +193,10 @@ private fun CategoryContent(
             BootStartSettingsSection(autoConnect = wireless.connectOnBluetooth && !wireless.wiredOnly) {
                 ConnectOnBluetoothSetting(wireless)
             }
-        SettingsCategory.AUDIO -> AudioSettingsSection()
+        SettingsCategory.AUDIO -> Column(verticalArrangement = Arrangement.spacedBy(if (LocalCompact.current) 12.dp else 20.dp)) {
+            AudioSettingsSection()
+            SpeedVolumeSettingsSection()
+        }
         SettingsCategory.KEYS -> MediaKeySettingsSection()
         SettingsCategory.DIAGNOSTICS -> DiagnosticsSettingsSection()
     }

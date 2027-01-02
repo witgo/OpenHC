@@ -114,13 +114,13 @@ internal class LocalAdbRunner(
             AdbSwitchResult.FAILED
         }
 
-    private companion object {
+    companion object {
         const val KEY_DIR = "adb"
         const val KEY_COMMENT = "OpenHC"
         val keyLock = Any()
 
         /** 读本应用的 ADB 钥匙，没有就生成一把。几个功能的后台线程可能同时来读，加锁免得各生成一把。 */
-        fun loadKeys(app: Context): KeyPair = synchronized(keyLock) {
+        internal fun loadKeys(app: Context): KeyPair = synchronized(keyLock) {
             val dir = File(app.noBackupFilesDir, KEY_DIR)
             val private = File(dir, "key")
             val public = File(dir, "key.pub")

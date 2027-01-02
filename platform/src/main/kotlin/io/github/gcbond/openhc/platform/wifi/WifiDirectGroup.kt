@@ -22,6 +22,7 @@ import java.net.NetworkInterface
 import java.net.SocketException
 import java.security.SecureRandom
 import java.util.Collections
+import java.util.UUID
 import kotlin.random.asKotlinRandom
 
 /** 建好的直连组，全部原样写进给手机的连接串。toString 不含组名和口令。 */
@@ -73,7 +74,8 @@ interface DirectGroupEvents {
  *   再按老接口建组，组名和口令由系统生成；这两个版本读不回组的频率，按指定的信道报给手机。有的车机系统不认这个接口，
  *   建组时明说没建成。指定的信道在拆组后设回不限制。
  *
- * - 建之前先拆掉残留的组（进程被杀后系统可能还留着上次的组），并确认拆干净；
+ * - 建之前只回收 OpenHC 自己的残留组（固定组名前缀、上次记下的组名或旧版的随机名），并确认拆干净；
+ *   遇到别的应用或系统正在用的直连组不动它，直接报错，交给用户先断开；
  * - 依次试频率（安卓 10 起按 [DirectGroupRules.plan]，安卓 6～9 按 [DirectGroupRules.pinnedPlan]）：系统拒绝、
  *   或申请后 [GROUP_WAIT_MS] 内组没建好，就拆掉换下一个；
  * - 建好后从系统读回组名、口令、网卡名（安卓 10 起还有实际频率），再读网卡上的 IPv4 和硬件地址（组主 MAC）；
@@ -95,6 +97,16 @@ class WifiDirectGroupOwner(
     private val thread = HandlerThread("OpenHC-Direct").also { it.start() }
     private val handler = Handler(thread.looper)
     private val random = SecureRandom().asKotlinRandom()
+    private val ownershipPrefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** 固定前缀用的安装范围标识：本应用首次建组时生成并持久化的随机 UUID，不读取任何硬件标识。 */
+    private val ownershipPrefix: String by lazy {
+        val scope = ownershipPrefs.getString(KEY_SCOPE_ID, null)?.takeIf { it.isNotBlank() }
+            ?: UUID.randomUUID().toString().also { id ->
+                ownershipPrefs.edit().putString(KEY_SCOPE_ID, id).commit()
+            }
+        DirectGroupRules.ownershipPrefix(app.packageName, scope)
+    }
 
     // ---------------------------------------------------------------- 以下只在工作线程上访问
 
@@ -125,6 +137,12 @@ class WifiDirectGroupOwner(
 
     /** 「读不到组信息、按网卡地址确认」已经记过一笔。 */
     private var hiddenInfoNoted = false
+
+    /** 本次启动确实向系统申请过建组：结束时只在这种情况下拆组。 */
+    private var removeOwnGroupOnEnd = false
+
+    /** 最近一次调用 createGroup 的单调时刻，用来区分驱动快速 BUSY 与等待用户确认弹框。 */
+    private var requestStartedAtMillis = 0L
 
     override fun start() {
         handler.post { begin() }
@@ -169,8 +187,16 @@ class WifiDirectGroupOwner(
         )
         stage = Stage.CLEARING
         groupInfo { group ->
-            if (group == null) return@groupInfo attempt(0)
-            log("先拆掉残留的直连组（${if (group.isGroupOwner) "本机是组主" else "本机是组成员"}）")
+            if (group == null) {
+                if (ownershipPrefs.contains(KEY_OWNED_GROUP)) ownershipPrefs.edit().remove(KEY_OWNED_GROUP).apply()
+                return@groupInfo attempt(0)
+            }
+            val recorded = ownershipPrefs.getString(KEY_OWNED_GROUP, null)
+            if (!DirectGroupRules.ownedGroup(group.networkName, group.isGroupOwner, recorded, ownershipPrefix)) {
+                fail("系统里已有一个不是 OpenHC 建的 WiFi 直连组，先断开它再试")
+                return@groupInfo
+            }
+            log("先拆掉自己残留的直连组（${if (group.isGroupOwner) "本机是组主" else "本机是组成员"}）")
             deadline = now() + CLEAR_WAIT_MS
             removeGroup { waitCleared() }
         }
@@ -205,7 +231,7 @@ class WifiDirectGroupOwner(
             pass = ""
             attemptPinned(m, ch, frequency)
         } else {
-            name = DirectGroupRules.networkName(random)
+            name = DirectGroupRules.networkName(ownershipPrefix, random)
             pass = DirectGroupRules.passphrase(random)
             attemptConfigured(m, ch, i, frequency)
         }
@@ -220,6 +246,7 @@ class WifiDirectGroupOwner(
             override fun onFailure(reason: Int) = onCreateRejected(reason)
         }
         try {
+            requestStartedAtMillis = now()
             if (frequency == null) {
                 m.createGroup(ch, listener)
             } else {
@@ -284,6 +311,7 @@ class WifiDirectGroupOwner(
 
     private fun createLegacy(m: WifiP2pManager, ch: WifiP2pManager.Channel) {
         try {
+            requestStartedAtMillis = now()
             m.createGroup(
                 ch,
                 object : WifiP2pManager.ActionListener {
@@ -310,6 +338,7 @@ class WifiDirectGroupOwner(
 
     private fun onCreateAccepted() {
         if (stopped || stage != Stage.CREATING) return
+        removeOwnGroupOnEnd = true
         log("按 ${label(requested)} 申请建组：系统收下了，等组建好")
         stage = Stage.WAITING_GROUP
         deadline = now() + GROUP_WAIT_MS
@@ -318,7 +347,25 @@ class WifiDirectGroupOwner(
 
     private fun onCreateRejected(reason: Int) {
         if (stopped || stage != Stage.CREATING) return
-        log("按 ${label(requested)} 建组被系统拒绝（${reasonText(reason)}），换下一个")
+        val replyMillis = (now() - requestStartedAtMillis).coerceAtLeast(0L)
+        val busy = reason == WifiP2pManager.BUSY
+        val hotspot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && busy) {
+            CarHotspotStatus.isEnabled(app)
+        } else {
+            null
+        }
+        if (P2pHotspotConflict.isPrompt(Build.VERSION.SDK_INT, hotspot, busy, replyMillis)) {
+            log(
+                "按 ${label(requested)} 建组被系统拒绝（BUSY，耗时 ${replyMillis}ms，车机热点已开）：" +
+                    "Android 正在等用户确认关闭热点，停止换频点重试",
+            )
+            fail("Android 正在询问是否关闭车机热点，未获得允许，已停止重试。请先手动关闭车机自带热点，或换用其他无线方式。")
+            return
+        }
+        log(
+            "按 ${label(requested)} 建组被系统拒绝（${reasonText(reason)}，耗时 ${replyMillis}ms，" +
+                "车机热点 ${hotspot?.let { if (it) "已开" else "未开" } ?: "未知"}），换下一个",
+        )
         next()
     }
 
@@ -379,6 +426,9 @@ class WifiDirectGroupOwner(
         InterfaceAddresses.crossCheck(MacText.of(interfaceMac), linkLocal)?.let(log)
         if (source == DirectMacSource.PLACEHOLDER) log("读不到直连网卡的真实 MAC，连接串里的组主 MAC 用占位值（手机认不出组，不会加入）")
         stage = Stage.READY
+        if (!ownershipPrefs.edit().putString(KEY_OWNED_GROUP, networkName).commit()) {
+            log("记不下这次直连组的名字：下次进程被杀后可能认不出它")
+        }
         holdCellular()
         val group = DirectGroup(ip, networkName, mac, passphrase, frequency, iface, source, requested, frequencyReadBack = !legacy)
         built = group
@@ -421,7 +471,6 @@ class WifiDirectGroupOwner(
             thread.quitSafely()
             return
         }
-        log("拆掉直连组")
         var finished = false
         // 系统回话和超时谁先到谁收尾，只收一次。
         val finish = Runnable {
@@ -448,6 +497,18 @@ class WifiDirectGroupOwner(
                 finish.run()
             }
         }
+        if (!removeOwnGroupOnEnd) {
+            // 启动时遇到的是别人的组，或这次根本没建成组：只收尾（必要时把安卓 6～9 的信道设回），绝不拆组。
+            log("这次没有创建直连组，不拆组")
+            if (pinned) {
+                unpin(m, ch) { handler.post(finish) }
+                handler.postDelayed(finish, UNPIN_WAIT_MS)
+            } else {
+                finish.run()
+            }
+            return
+        }
+        log("拆掉直连组")
         // 超时兜底：removeGroup 不回调时也要推进到卸载信道/收尾，不能把 pinned 信道留在固定频点上。
         handler.postDelayed({
             if (!removed) {
@@ -639,6 +700,10 @@ class WifiDirectGroupOwner(
     private fun now() = SystemClock.elapsedRealtime()
 
     private companion object {
+        const val PREFS = "openhc-wifi-direct"
+        const val KEY_SCOPE_ID = "scope_id"
+        const val KEY_OWNED_GROUP = "owned_group"
+
         /** 安卓 6～9：组的频率只能靠指定信道定下来，读不回。 */
         val legacy: Boolean get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
 

@@ -1,6 +1,7 @@
 package io.github.gcbond.openhc.core.session
 
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.DatagramPacket
@@ -26,6 +27,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.junit.Assume
 
 /** 执行器在本机回环上的收发、监听、连接、UDP、关闭与线程回收。 */
 class SocketRunnerTest {
@@ -878,6 +880,17 @@ class SocketRunnerTest {
      */
     @Test
     fun `同一端口主机地址变化后重新解析并送达`() {
+        // 这段用例依赖 Linux 的 127.0.0.0/8 回环别名；macOS 默认只有 127.0.0.1。
+        val loopbackAlias = try {
+            DatagramSocket(null).use {
+                it.bind(InetSocketAddress("127.0.0.2", 0))
+            }
+            true
+        } catch (e: IOException) {
+            false
+        }
+        Assume.assumeTrue("当前系统没有 127.0.0.2 回环别名，跳过 Linux 专用用例", loopbackAlias)
+
         val first = ByteArray(11) { (it + 3).toByte() }
         val second = ByteArray(29) { (it * 5).toByte() }
         val receiverA = DatagramSocket(null).also {

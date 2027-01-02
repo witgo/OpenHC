@@ -44,7 +44,10 @@ internal object RtspTemplates {
     fun teardown(cseq: Int): String = "TEARDOWN  RTSP/1.0\r\nCSeq: $cseq\r\n\r\n"
 
     private val WEEKDAYS = arrayOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
-    private val dateCalendar = ThreadLocal.withInitial { Calendar.getInstance(Locale.US) }
+    // Android API 23 没有 ThreadLocal.withInitial；用 ThreadLocal 子类保持同样的线程隔离。
+    private val dateCalendar = object : ThreadLocal<Calendar>() {
+        override fun initialValue(): Calendar = Calendar.getInstance(Locale.US)
+    }
 
     /**
      * Date 头的取值：本地时间 `yyyy-MM-dd HH:mm:ss`（24 小时制），后接 ` AM ` 或 ` PM `

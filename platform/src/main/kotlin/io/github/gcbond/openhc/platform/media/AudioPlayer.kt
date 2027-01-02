@@ -143,6 +143,10 @@ class AudioPlayer(
     var playbackSpeed: Double = 1.0
         private set
 
+    /** 随速音量的动态增益（1 原样）；播放线程每写一块 PCM 前读取。 */
+    @Volatile
+    private var speedGain: Float = 1f
+
     private val thread = Thread({ run() }, "OpenHC-AudioPlayer-${usage.name.lowercase()}")
 
     /** 调用方要的音量（0～1），播放线程发现变了就设到音轨上。 */
@@ -235,6 +239,11 @@ class AudioPlayer(
      */
     fun setVolume(volume: Float) {
         requestedVolume = volume.coerceIn(0f, 1f)
+    }
+
+    /** 随速音量的线性增益；小于 1 或无效值按 1（不改变声音）。任意线程可调用。 */
+    fun setSpeedGain(gain: Float) {
+        speedGain = if (gain.isFinite() && gain >= 1f) gain else 1f
     }
 
     /**
@@ -387,12 +396,13 @@ class AudioPlayer(
             length = inputLength
         }
         if (length == 0) return
-        // 先乘增益再写音轨；超出 16 位范围的采样由 PcmGain 夹住。
+        // 先乘固定增益和随速动态增益，再写音轨；总增益大于 1 时由 PcmGain 软限幅，避免硬削波。
         var source = data
         var sourceOffset = offset
-        if (gain != 1f && length > 0) {
+        val totalGain = gain * speedGain
+        if (totalGain != 1f && length > 0) {
             if (gainBuffer.size < length) gainBuffer = ByteArray(length)
-            PcmGain.apply(data, offset, length, gain, gainBuffer)
+            PcmGain.apply(data, offset, length, totalGain, gainBuffer)
             source = gainBuffer
             sourceOffset = 0
         }

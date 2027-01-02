@@ -688,7 +688,9 @@ class RealStackIntegrationTest {
             stack.awaitEvent("开始认证") { it is SessionEvent.AuthStarted }
             // 发了半条 JSON 后手机关掉认证连接：应按连接中断（带未完成消息）结束认证。
             auth.send("{\"oper_type\":3,\"data\":\"")
-            auth.close()
+            // 这里只半关闭输出：直接 close() 时若还有没读走的握手应答，TCP 可能以 RST 结束，
+            // 会被正确地归为网络错误，测不到「半条消息断开」这条路径。
+            auth.shutdownOutput()
             val reason = assertIs<EndReason.AuthFailed>(stack.ended())
             val failure = assertIs<AuthFailure.ConnectionClosed>(reason.failure)
             assertTrue(failure.incompleteMessage)

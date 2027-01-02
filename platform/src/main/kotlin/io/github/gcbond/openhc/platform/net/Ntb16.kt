@@ -160,7 +160,10 @@ object Ntb16 {
         }
     }
 
-    private val parseScratch = ThreadLocal.withInitial { ArrayList<ParseScratch>() }
+    // Android API 23 没有 ThreadLocal.withInitial；用 ThreadLocal 子类保持同样的线程隔离。
+    private val parseScratch = object : ThreadLocal<ArrayList<ParseScratch>>() {
+        override fun initialValue(): ArrayList<ParseScratch> = ArrayList()
+    }
 
     /** 校验 NTH16，返回这块 NTB 的有效长度（相对 [offset]）。 */
     private fun checkedBlockLimit(block: ByteArray, offset: Int, length: Int): Int {

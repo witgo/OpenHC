@@ -20,7 +20,7 @@
     <string name="settings_audio_navigation_gain_summary">给导航播报单独加的数字增益，音乐不受影响</string>
     <string name="settings_audio_navigation_gain_off">关</string>
     <string name="settings_audio_navigation_gain_plus">+%1$d dB</string>
-    <string name="settings_audio_navigation_gain_hint">手机送来的导航电平偏低、车机导航音量拉满还是小时往右拖。0 到 +24 dB，每 1 dB 一档，松手保存，下次连接生效。加的是数字增益，超过满幅会夹住；「试听」不受影响（它按原始电平放，用来看车机通路）。</string>
+    <string name="settings_audio_navigation_gain_hint">手机送来的导航电平偏低、车机导航音量拉满还是小时往右拖。0 到 +24 dB，每 1 dB 一档，松手保存，下次连接生效。加的是数字增益，超过阈值会平滑压缩，避免削波失真；「试听」不受影响（它按原始电平放，用来看车机通路）。</string>
     <string name="settings_audio_media_stream">音乐声道</string>
     <string name="settings_audio_media_stream_hint">一般留「自动」。指定了号，音乐的延迟会大一点。</string>
     <string name="settings_audio_stream_auto">自动</string>

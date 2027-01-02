@@ -6,7 +6,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
-/** 导航增益：分贝换算、按 16 位小端采样放大、超范围夹住，以及它只作用于导航那一路。 */
+/** 增益：分贝换算、按 16 位小端采样放大、超过拐点软限幅，以及它只作用于导航那一路。 */
 class PcmGainTest {
 
     private fun pcm(vararg samples: Int): ByteArray {
@@ -27,6 +27,7 @@ class PcmGainTest {
         assertEquals(1.9953f, PcmGain.linear(6), 0.001f, "6dB 约 2 倍")
         assertEquals(3.9811f, PcmGain.linear(12), 0.001f, "12dB 约 4 倍")
         assertEquals(10f, PcmGain.linear(20), 0.001f)
+        assertEquals(1f, PcmGain.linear(Double.NaN), "无效分贝按原样")
     }
 
     @Test
@@ -41,12 +42,38 @@ class PcmGainTest {
     }
 
     @Test
-    fun samplesBeyondSixteenBitsAreClamped() {
+    fun loudSamplesAreSoftLimitedInsteadOfHardClipped() {
         val src = pcm(30_000, -30_000)
         val dst = ByteArray(src.size)
         PcmGain.apply(src, 0, src.size, 2f, dst)
-        assertEquals(PcmGain.MAX, sampleAt(dst, 0))
-        assertEquals(PcmGain.MIN, sampleAt(dst, 1))
+        val positive = sampleAt(dst, 0)
+        val negative = sampleAt(dst, 1)
+        assertTrue(positive > 26_213, "限幅后仍要放大：$positive")
+        assertTrue(positive < PcmGain.MAX, "峰值不能越过 16 位上限：$positive")
+        assertEquals(-positive, negative, "正负对称")
+    }
+
+    @Test
+    fun softLimiterStaysMonotonicWithoutFlatTop() {
+        // 都在拐点之上，输入越大输出仍越大；硬夹住时这三个会全部等于 32767。
+        val inputs = intArrayOf(14_000, 17_000, 24_000, 32_000)
+        val out = inputs.map { input ->
+            val src = pcm(input)
+            val dst = ByteArray(src.size)
+            PcmGain.apply(src, 0, src.size, 3f, dst)
+            sampleAt(dst, 0)
+        }
+        assertTrue(out.zipWithNext().all { (a, b) -> b > a }, out.toString())
+        assertTrue(out.all { it in PcmGain.MIN..PcmGain.MAX })
+    }
+
+    @Test
+    fun samplesBelowTheKneeAreOnlyScaled() {
+        val src = pcm(1_000, -2_000)
+        val dst = ByteArray(src.size)
+        PcmGain.apply(src, 0, src.size, 2f, dst)
+        assertEquals(2_000, sampleAt(dst, 0))
+        assertEquals(-4_000, sampleAt(dst, 1))
     }
 
     @Test

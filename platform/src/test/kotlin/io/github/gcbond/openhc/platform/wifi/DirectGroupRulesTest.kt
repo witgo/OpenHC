@@ -45,14 +45,43 @@ class DirectGroupRulesTest {
     @Test
     fun nameAndPassphraseFollowTheRules() {
         val random = Random(42)
+        val prefix = DirectGroupRules.ownershipPrefix("io.github.gcbond.openhc", "scope")
         repeat(50) {
-            val name = DirectGroupRules.networkName(random)
-            assertTrue(Regex("DIRECT-[A-Za-z0-9]{2}-OpenHC").matches(name), name)
+            val name = DirectGroupRules.networkName(prefix, random)
+            assertTrue(Regex("DIRECT-oh[0-9a-f]{12}-[A-Za-z0-9]{2}").matches(name), name)
             assertTrue(name.toByteArray().size <= 32)
             val pass = DirectGroupRules.passphrase(random)
             assertEquals(16, pass.length)
             assertTrue(pass.all { it.isLetterOrDigit() && it.code < 128 }, pass)
         }
+    }
+
+    @Test
+    fun ownershipPrefixIsStableAndScoped() {
+        val one = DirectGroupRules.ownershipPrefix("io.github.gcbond.openhc", "device-1")
+        assertEquals(one, DirectGroupRules.ownershipPrefix("io.github.gcbond.openhc", "device-1"))
+        assertTrue(one.startsWith("DIRECT-oh") && one.endsWith("-"), one)
+        assertEquals(22, one.length)
+        assertTrue(one != DirectGroupRules.ownershipPrefix("io.github.gcbond.openhc", "device-2"))
+        assertTrue(one != DirectGroupRules.ownershipPrefix("io.github.gcbond.openhc.copy", "device-1"))
+    }
+
+    @Test
+    fun onlyOwnGroupsAreReclaimed() {
+        val prefix = DirectGroupRules.ownershipPrefix("io.github.gcbond.openhc", "scope")
+        val ownName = "DIRECT-oh${prefix.substringAfter("DIRECT-oh").substringBefore("-")}-AB"
+        assertTrue(DirectGroupRules.ownedGroup(ownName, isGroupOwner = true, recorded = null, prefix = prefix))
+        assertTrue(
+            DirectGroupRules.ownedGroup("DIRECT-abc-XYZ", isGroupOwner = true, recorded = "DIRECT-abc-XYZ", prefix = prefix),
+            "安卓 6～9 保存下来的实际组名",
+        )
+        assertTrue(
+            DirectGroupRules.ownedGroup("DIRECT-ab-OpenHC", isGroupOwner = true, recorded = null, prefix = prefix),
+            "旧版本的组名",
+        )
+        assertTrue(!DirectGroupRules.ownedGroup("DIRECT-OtherApp", isGroupOwner = true, recorded = null, prefix = prefix))
+        assertTrue(!DirectGroupRules.ownedGroup(ownName, isGroupOwner = false, recorded = ownName, prefix = prefix))
+        assertTrue(!DirectGroupRules.ownedGroup(null, isGroupOwner = true, recorded = ownName, prefix = prefix))
     }
 
     @Test

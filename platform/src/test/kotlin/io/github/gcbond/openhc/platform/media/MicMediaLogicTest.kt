@@ -8,6 +8,14 @@ import kotlin.test.assertFailsWith
 class MicMediaLogicTest {
 
     @Test
+    fun `麦克风音源顺序先通话再识别最后普通麦克风`() {
+        assertEquals(
+            listOf("VOICE_COMMUNICATION", "VOICE_RECOGNITION", "MIC"),
+            MicCapture.SOURCES.map { it.second },
+        )
+    }
+
+    @Test
     fun `麦克风格式的块大小与校验`() {
         val mono16k = MicCapture.Format(16_000, 1)
         assertEquals("16000Hz/1声道/16位", mono16k.toString())

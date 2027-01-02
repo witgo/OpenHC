@@ -65,7 +65,10 @@ internal class KeyAgreementVersion(val first: Long, val second: Long, val third:
     override fun equals(other: Any?): Boolean =
         other is KeyAgreementVersion && first == other.first && second == other.second && third == other.third
 
-    override fun hashCode(): Int = 31 * (31 * first.hashCode() + second.hashCode()) + third.hashCode()
+    // Android API 23 的 Long 没有静态 hashCode(long)；按同样的位混合算法算即可，不需要跨平台稳定。
+    override fun hashCode(): Int = 31 * (31 * mix(first) + mix(second)) + mix(third)
+
+    private fun mix(value: Long): Int = (value xor (value ushr 32)).toInt()
 
     private fun parts() = longArrayOf(first, second, third)
 

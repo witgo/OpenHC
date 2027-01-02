@@ -11,7 +11,8 @@ import java.io.Closeable
 
 /**
  * 车机麦克风采集：AudioRecord 单声道 16 位。音源优先 `VOICE_COMMUNICATION`（系统按通话处理，常自带回声消除），
- * 开不了退到 `MIC`；系统有回声消除（AcousticEchoCanceler）、降噪（NoiseSuppressor）就打开。
+ * 开不了时退到 `VOICE_RECOGNITION`（绕过通话处理，有的车机在电话状态下只有它没被静音），再退到 `MIC`；
+ * 系统有回声消除（AcousticEchoCanceler）、降噪（NoiseSuppressor）就打开。
  *
  * 每 20ms 经 [Sink] 交出一块 [Format] 格式的 PCM（16 位小端交错）。设备开不了要的采样率时，按 [CAPTURE_RATES]
  * 依次试，用能开的采、重采样到要的（[PcmResampler]）；要双声道时把单声道复制成两个声道。
@@ -379,8 +380,9 @@ class MicCapture(
         /** 开不了要的采样率时依次试的采样率。 */
         val CAPTURE_RATES = listOf(48_000, 16_000, 44_100, 32_000, 8_000)
 
-        private val SOURCES = listOf(
+        internal val SOURCES = listOf(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION to "VOICE_COMMUNICATION",
+            MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION",
             MediaRecorder.AudioSource.MIC to "MIC",
         )
 

@@ -9,4 +9,20 @@
     <string name="settings_mic_profile_pcm">声明 16kHz 单声道 PCM（默认：手机会要 PCM）</string>
     <string name="settings_mic_profile_none">不声明能力（手机按自己的默认要，可能要 AAC；用来对比）</string>
     <string name="mic_permission_denied">没有录音权限：这次连接不用车机麦克风，打电话、语音助手会用手机自己的麦克风。可以在设置的「声音（试验）」里重新申请。</string>
+    <string name="settings_mic_self_test">麦克风自检</string>
+    <string name="settings_mic_self_test_hint">不用连接手机：逐个测三个音源，各最多录 2 秒，只检查麦克风和 AAC 编码器，不改设置、不向手机发送声音。自检会占用麦克风约 6 秒，连接中可能抢不到；建议未连接时做。</string>
+    <string name="settings_mic_self_test_button">开始自检</string>
+    <string name="settings_mic_self_test_running">自检中…</string>
+    <string name="settings_mic_self_test_no_permission">没有录音权限：先点上面的「车机麦克风」或这里申请权限。</string>
+    <string name="settings_mic_self_test_item">%1$s：%2$s（%3$d Hz，峰值 %4$d，%5$d%% 实时）</string>
+    <string name="settings_mic_self_test_unopened">%1$s：%2$s</string>
+    <string name="settings_mic_self_test_session">会话会先用：%1$s（%2$s）</string>
+    <string name="settings_mic_self_test_session_none">会话没有可用的音源</string>
+    <string name="settings_mic_self_test_verdict_ok">正常</string>
+    <string name="settings_mic_self_test_verdict_silent">只录到静音</string>
+    <string name="settings_mic_self_test_verdict_slow">采集跟不上</string>
+    <string name="settings_mic_self_test_verdict_open_failed">打不开</string>
+    <string name="settings_mic_self_test_verdict_no_data">没有数据</string>
+    <string name="settings_mic_self_test_aac_ok">AAC 编码可用（%1$s）</string>
+    <string name="settings_mic_self_test_aac_failed">AAC 编码不可用：%1$s</string>
 </resources>

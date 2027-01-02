@@ -22,7 +22,12 @@ import io.github.gcbond.openhc.platform.media.AudioLaneSupervisor
 import io.github.gcbond.openhc.platform.media.AudioPlayer
 import io.github.gcbond.openhc.platform.media.AudioTuning
 import io.github.gcbond.openhc.platform.media.AudioUsage
+import io.github.gcbond.openhc.platform.media.PcmGain
 import io.github.gcbond.openhc.settings.AudioPreferences
+import io.github.gcbond.openhc.settings.SpeedVolumePreferences
+import io.github.gcbond.openhc.settings.SpeedVolumeSettings
+import io.github.gcbond.openhc.vehicle.SpeedVolumeMonitor
+import io.github.gcbond.openhc.vehicle.SpeedVolumeRuntime
 import io.github.gcbond.openhc.wireless.DebugOverrides
 import java.io.Closeable
 import java.util.EnumMap
@@ -59,6 +64,8 @@ internal class AudioOutput(
     private val lock = Any()
     private val prefs = AudioPreferences(app)
     private val tuning: AudioTuning = prefs.playbackTuning()
+    private val speedPrefs = SpeedVolumePreferences(app)
+    private val speedSettings: SpeedVolumeSettings = speedPrefs.read()
 
     /** 抓包到第一次有音频回调时才建（没声明扬声器、手机没要声音的连接不用开线程和文件）。 */
     private var capture: AudioCapture? = null
@@ -69,6 +76,13 @@ internal class AudioOutput(
 
     /** 焦点决定的各用途音量（新建的播放器也照这个设）。 */
     private val volumes = EnumMap<AudioUsage, Float>(AudioUsage::class.java)
+
+    /** 当前速度对应的增益（dB），由随速监控每秒更新。 */
+    @Volatile
+    private var speedGainDb = 0.0
+
+    private var speedChecked = false
+    private var speedMonitor: SpeedVolumeMonitor? = null
 
     /** 最近一次收到控制连接上的声音的时间（elapsedRealtime）；在 [lock] 里读写。 */
     private var lastControlAudioAt = Long.MIN_VALUE / 2
@@ -269,15 +283,18 @@ internal class AudioOutput(
 
     /** 连接结束：停掉播放、放掉焦点、写完抓包。只在调度线程上调用（执行器已经停了，不会再有回调）。 */
     override fun close() {
-        val (all, scheduler) = synchronized(lock) {
+        val (all, scheduler, monitor) = synchronized(lock) {
             if (closed) return
             closed = true
             val gone = streams.values.toList()
             streams.clear()
-            gone to rebuilds.also { rebuilds = null }
+            val monitor = speedMonitor
+            speedMonitor = null
+            Triple(gone, rebuilds.also { rebuilds = null }, monitor)
         }
         scheduler?.shutdownNow()
         for (stream in all) stream.finish()
+        monitor?.close()
         // 各路的「停止出声」已经投给焦点控制；它在这些之后放掉全部焦点、停线程。
         synchronized(lock) { focus.also { focus = null } }?.close()
         synchronized(lock) { capture }?.close()
@@ -441,6 +458,7 @@ internal class AudioOutput(
 
     /** 在持有 [lock] 时调用：按这一路的格式、调音和当前音量建播放器。 */
     private fun createPlayer(stream: Stream): AudioPlayer {
+        ensureSpeedMonitor()
         val player = AudioPlayer(
             stream.format,
             stream,
@@ -448,8 +466,43 @@ internal class AudioOutput(
             stream.usage,
             stream.tuning.gainFor(stream.usage),
         )
+        player.setSpeedGain(speedGainFor(stream.usage))
         volumes[stream.usage]?.let { player.setVolume(it) }
         return player
+    }
+
+    /** 第一次真的建播放器时才启动随速监控：没有音频会话就不读 ADB、不订阅定位。 */
+    private fun ensureSpeedMonitor() {
+        if (speedChecked) return
+        speedChecked = true
+        if (!speedSettings.enabled) return
+        val monitor = SpeedVolumeMonitor(
+            app,
+            speedSettings,
+            onGainDb = { db -> applySpeedGain(db) },
+            onStatus = { status -> SpeedVolumeRuntime.publish(status) },
+        )
+        speedMonitor = monitor
+        monitor.start()
+    }
+
+    /** 监控线程回调：把同一个速度 dB 按用途和开关变成各路线性增益。 */
+    private fun applySpeedGain(db: Double) {
+        synchronized(lock) {
+            if (closed) return
+            speedGainDb = if (db.isFinite() && db > 0.0) db else 0.0
+            for (stream in streams.values) stream.player.setSpeedGain(speedGainFor(stream.usage))
+        }
+    }
+
+    private fun speedGainFor(usage: AudioUsage): Float {
+        val db = when (usage) {
+            AudioUsage.MEDIA -> speedGainDb
+            AudioUsage.NAVIGATION -> if (speedSettings.navigationGain) speedGainDb else 0.0
+            AudioUsage.CALL -> if (speedSettings.callGain) speedGainDb else 0.0
+            AudioUsage.ASSISTANT, AudioUsage.RINGTONE -> 0.0
+        }
+        return PcmGain.linear(db)
     }
 
     /** 播放器 fatal 失败后按退避策略重建这一路；次数用完就放弃，不再永久静默重试。 */

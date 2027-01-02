@@ -19,9 +19,9 @@ class LogLimiter(
 
     private class Bucket(var nextAt: Long, var suppressed: Int)
 
-    private val buckets = object : LinkedHashMap<String, Bucket>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bucket>?): Boolean = size > maxKeys
-    }
+    // 不继承 LinkedHashMap 覆写 removeEldestEntry：Kotlin 会为这种子类生成 getOrDefault/remove(Object, Object)
+    // 的桥接方法，API 23 的签名检查过不了。这里用普通 LinkedHashMap，加新 key 前自己淘汰最旧的。
+    private val buckets = LinkedHashMap<String, Bucket>(16, 0.75f, true)
 
     /** 允许输出时返回上次以来被抑制的条数；仍在限频窗口内时返回 null。 */
     @Synchronized
@@ -29,6 +29,7 @@ class LogLimiter(
         val now = clock()
         val bucket = buckets[key]
         if (bucket == null) {
+            evictOldestIfFull()
             buckets[key] = Bucket(now + intervalMillis, 0)
             return 0
         }
@@ -46,5 +47,15 @@ class LogLimiter(
     @Synchronized
     fun clear() {
         buckets.clear()
+    }
+
+    /** 只在加入新 key 前调用；访问顺序为 true 时第一个条目就是最久没被访问的。 */
+    private fun evictOldestIfFull() {
+        if (buckets.size < maxKeys) return
+        val eldest = buckets.entries.iterator()
+        if (eldest.hasNext()) {
+            eldest.next()
+            eldest.remove()
+        }
     }
 }

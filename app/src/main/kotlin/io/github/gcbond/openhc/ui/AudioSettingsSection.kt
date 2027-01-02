@@ -48,6 +48,7 @@ import io.github.gcbond.openhc.platform.media.AudioPreview
 import io.github.gcbond.openhc.platform.media.AudioStreamChoice
 import io.github.gcbond.openhc.platform.media.AudioTuning
 import io.github.gcbond.openhc.platform.media.AudioUsage
+import io.github.gcbond.openhc.platform.media.MicSelfTest
 import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.settings.PcmPhoneRecord
 import java.text.DateFormat
@@ -104,6 +105,7 @@ internal fun AudioSettingsSection() {
             prefs.micEnabled = it
             if (it && !granted) askForMic()
         }
+        MicSelfTestRow(context, granted, askForMic)
         val delays = AudioPreferences.DELAY_CHOICES
         ChoiceRow(
             title = stringResource(R.string.settings_audio_delay),
@@ -185,6 +187,105 @@ internal fun AudioSettingsSection() {
         }
     }
 }
+
+/** 麦克风自检：不用连接手机，逐个音源听 2 秒，检查录音和 AAC 编码器。 */
+@Composable
+private fun MicSelfTestRow(context: Context, granted: Boolean, askForMic: () -> Unit) {
+    val main = remember { Handler(Looper.getMainLooper()) }
+    var busy by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    GroupRow(spacing = 8.dp) {
+        RowHeader(
+            stringResource(R.string.settings_mic_self_test),
+            stringResource(R.string.settings_mic_self_test_hint),
+        )
+        ActionButton(
+            stringResource(if (busy) R.string.settings_mic_self_test_running else R.string.settings_mic_self_test_button),
+            enabled = !busy,
+            onClick = {
+                if (!granted) {
+                    askForMic()
+                } else {
+                    busy = true
+                    note = null
+                    val app = context.applicationContext
+                    Thread({
+                        val report = MicSelfTest().run(app)
+                        Log.i(MIC_SELF_TEST_TAG, micSelfTestLog(report))
+                        main.post {
+                            busy = false
+                            note = micSelfTestNote(context, report)
+                        }
+                    }, "OpenHC-MicSelfTest").start()
+                }
+            },
+        )
+        note?.let { (text, warn) -> RowNote(text, warn) }
+    }
+}
+
+private fun micSelfTestNote(context: Context, report: MicSelfTest.Report): Pair<String, Boolean> {
+    if (!report.permitted) {
+        return context.getString(R.string.settings_mic_self_test_no_permission) to true
+    }
+    val lines = ArrayList<String>()
+    for (result in report.results) {
+        val verdict = micSelfTestVerdict(context, result.verdict)
+        if (!result.opened) {
+            lines += context.getString(R.string.settings_mic_self_test_unopened, result.source, verdict)
+        } else {
+            lines += context.getString(
+                R.string.settings_mic_self_test_item,
+                result.source,
+                verdict,
+                result.sampleRate ?: 0,
+                result.peak,
+                result.realtimePercent,
+            )
+        }
+    }
+    val session = report.sessionSource
+    lines += if (session == null) {
+        context.getString(R.string.settings_mic_self_test_session_none)
+    } else {
+        context.getString(
+            R.string.settings_mic_self_test_session,
+            session.source,
+            micSelfTestVerdict(context, session.verdict),
+        )
+    }
+    lines += if (report.aac.available) {
+        context.getString(R.string.settings_mic_self_test_aac_ok, report.aac.detail)
+    } else {
+        context.getString(R.string.settings_mic_self_test_aac_failed, report.aac.detail)
+    }
+    return lines.joinToString("\n") to !report.ok
+}
+
+/** 一次自检写一行结果，便于和界面、诊断日志核对；不含录音内容。 */
+private fun micSelfTestLog(report: MicSelfTest.Report): String {
+    if (!report.permitted) return "麦克风自检：没有录音权限"
+    val sources = report.results.joinToString("；") { result ->
+        buildString {
+            append(result.source).append('=').append(result.verdict.name)
+            result.sampleRate?.let { append("，").append(it).append("Hz") }
+            append("，峰值 ").append(result.peak).append("，实时 ").append(result.realtimePercent).append('%')
+        }
+    }
+    val session = report.sessionSource?.let { "${it.source}（${it.verdict.name}）" } ?: "无"
+    val aac = (if (report.aac.available) "可用" else "不可用") + "（${report.aac.detail}）"
+    return "麦克风自检：$sources；会话先用：$session；AAC $aac"
+}
+
+private fun micSelfTestVerdict(context: Context, verdict: MicSelfTest.Verdict): String = context.getString(
+    when (verdict) {
+        MicSelfTest.Verdict.OK -> R.string.settings_mic_self_test_verdict_ok
+        MicSelfTest.Verdict.SILENT -> R.string.settings_mic_self_test_verdict_silent
+        MicSelfTest.Verdict.SLOW -> R.string.settings_mic_self_test_verdict_slow
+        MicSelfTest.Verdict.OPEN_FAILED -> R.string.settings_mic_self_test_verdict_open_failed
+        MicSelfTest.Verdict.NO_DATA -> R.string.settings_mic_self_test_verdict_no_data
+    },
+)
 
 /** 一台改用 AAC 的手机：名字、编号前 6 位、原因、记下的日期，右边「恢复 PCM」。 */
 @Composable
@@ -358,6 +459,9 @@ private fun StreamChips(selected: Int, onSelect: (Int) -> Unit) {
 
 /** 试听结果写进声音那一路的日志（和播放同一个标签）。 */
 private const val PREVIEW_TAG = "OpenHC-Audio"
+
+/** 麦克风自检的结果日志；只在用户点一次自检时写一行。 */
+private const val MIC_SELF_TEST_TAG = "OpenHC-MicSelfTest"
 
 /** 每个声道格子的宽度：「自动」两个字也放得下。 */
 private val CHIP_WIDTH = 52.dp
